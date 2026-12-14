@@ -36,13 +36,17 @@ def collect_device_id(*candidates):
 
 
 class IdentityRegistry:
-    def __init__(self, directory, store=None):
+    def __init__(self, directory, store=None, station_peers=None):
         # Единственное хранилище — StateStore (WAL, FK, транзакции).
         self.store = store or StateStore(Path(directory) / "emulator.sqlite3")
         self.data = self._load()
         # Оперативная активность известных устройств: sn → {'ts','ip','source'}.
         # Живёт в памяти (не в БД): каждый HTTP-обмен пишет сюда, персистить нечего.
         self.activity = {}
+        # Реестр адресов колонок (station_peers.StationPeers) или None: доверенное
+        # наблюдение отмечает адрес соединения как адрес колонки — с этого момента
+        # фронт и диспетчер перехватывают весь её трафик
+        self.station_peers = station_peers
 
     GROUPS_META_KEY = "identity_groups"
     USER_QUASAR_META_KEY = "identity_user_quasar"  # {user_id: [{path, source}]} — слой аккаунта Quasar
@@ -422,12 +426,6 @@ class IdentityRegistry:
         IP и сломал resolve_by_ip."""
         device_id = self.text(device_id, 'DeviceId')
         device = self.resolve(device_id)
-        if device:
-            # Активность известного устройства — для индикатора «виден» и последнего IP.
-            previous = self.activity.get(device['sn'], {})
-            self.activity[device['sn']] = {'ts': time.time(),
-                                           'ip': (ip or previous.get('ip')) if trusted else previous.get('ip'),
-                                           'source': source or previous.get('source')}
         if not device and register:
             value = self.public()
             # glagol.security — при регистрации (кто раньше: она, /get_sync_info или
@@ -439,6 +437,15 @@ class IdentityRegistry:
             value['devices'].append(device_row)
             self.commit(value)
             device = self.resolve(device_id)
+        if device:
+            # Активность известного устройства — для индикатора «виден» и последнего IP.
+            # Первое же представление (только что зарегистрированное) — тоже.
+            previous = self.activity.get(device['sn'], {})
+            address = (ip or previous.get('ip')) if trusted else previous.get('ip')
+            self.activity[device['sn']] = {'ts': time.time(), 'ip': address, 'source': source or previous.get('source')}
+            if trusted and ip and self.station_peers is not None:
+                # адрес соединения — адрес колонки: детектор перехвата (station_peers)
+                self.station_peers.mark(ip, sn=device['sn'], device_id=device_id, source=source)
         return device
 
     def resolve(self, device_id):

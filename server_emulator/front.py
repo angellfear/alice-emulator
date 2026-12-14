@@ -26,6 +26,12 @@ ClientHello (до 32 КиБ, без расшифровки), из него — S
   попадает (защита от петли — upstream.resolver.local_addresses). "block" — все
   необслуживаемые отклоняются: соединение закрывается сразу после чтения SNI, TLS
   не состоялся.
+- колонка или посторонний клиент: адрес соединения сверяется с реестром адресов колонок
+  (station_peers). Обслуживаемый домен отдаётся эмулятору только колонке и loopback;
+  ещё не опознанный клиент получает эмулятор на доменах опознавания (quasar.yandex.net,
+  push.yandex.ru) — там колонка представляется; прочим (ПК, телефоны, браузер на самом
+  сервере) — настоящий Яндекс туннелем, как доменам вне сертификата. Когда адрес
+  опознан как колонка, его открытые туннели закрываются: переподключение идёт эмулятору.
 - каждое необслуживаемое имя фиксируется в Front.seen (имя → счётчик, в памяти с запуска
   фронта) — наружу через runtime.front_observed (api/server-front, «Дополнительно → Сервер»).
 
@@ -35,8 +41,9 @@ ClientHello (до 32 КиБ, без расшифровки), из него — S
 detail) — предупреждение, кроме ожидаемых потоков музыки поставщика (storage/strm:
 EXPECTED_TUNNEL_HOSTS/SUFFIXES) — для них info и общий шаблон домена в сообщении
 (strm-mar-NNN и т.п. меняется на каждый трек — иначе каждый NNN была бы своя запись),
-хосты авторизации — тоже info (ожидаемый туннель в Яндекс),
-предупреждение об отклонении непокрытого домена (режим в detail), ошибка открытия
+хосты авторизации — тоже info (ожидаемый туннель в Яндекс), туннель для клиента
+не колонки — info («Клиент не колонка», адрес клиента в detail; в замеченных домен
+не отмечается), предупреждение об отклонении непокрытого домена (режим в detail), ошибка открытия
 туннеля, старт фронта. Перенесено из реализаций фронтов прежних установок (dns_names_in_cert,
 cert_covers, разбор ClientHello, сплайс и помпа) и переписано под запуск
 эмулятора: одна конфигурация из server.json, журнал, защиты.
@@ -50,6 +57,7 @@ import logging
 
 from . import server_config
 from .server_log import log_event
+from .station_peers import normalize
 from .upstream.resolver import local_addresses
 
 log = logging.getLogger(__name__)
@@ -180,6 +188,8 @@ class Front:
         self.peers = {}  # (исходящий ip, исходящий порт, внутренний порт) → оригинальный пир
         self.connections = set()
         self.tunnels = {}  # host → число туннелей (для статуса/журнала)
+        self.tunnel_peers = {}  # адрес клиента не колонки → {(сокет клиента, сокет туннеля)} — закрываются при опознании
+        self.stations = None  # реестр адресов колонок (station_peers.StationPeers) — внедряет start()
         self.local_domain = ""  # server.json local_domain, обновляется в _policy
         self.seen = {}  # домены вне обслуживаемых с запуска фронта: host → {"count", "first"}
         self._server = None
@@ -196,13 +206,17 @@ class Front:
             return None
         return self.peers.get((peer[0], peer[1], local[1]))
 
-    async def start(self, host, port, internal_port, cert_path=None, dns_servers=None):
-        """Слушать публичный порт; sans — из листового сертификата, dns — для туннелей.
+    async def start(self, host, port, internal_port, cert_path=None, dns_servers=None, station_peers=None):
+        """Слушать публичный порт; sans — из листового сертификата, dns — для туннелей,
+        station_peers — реестр адресов колонок (нет — фронт обслуживает всех, как колонок).
         Туннель идёт на тот же порт публичного слушателя (443 в бою)."""
         self.sans = dns_names_in_cert(cert_path) if cert_path else ()
         self.internal_port = internal_port
         self.public_port = port
         self.dns_servers = [str(item).strip() for item in (dns_servers or DEFAULT_DNS) if str(item).strip()]
+        self.stations = station_peers
+        if station_peers is not None:
+            station_peers.subscribe(self._station_identified)
         self._server = await asyncio.start_server(self._connection, host, port)
         self.runtime.front_observed = self.seen  # «Дополнительно → Сервер»: список с кнопкой «Добавить»
         self.runtime.front_sans = self.sans  # имена сертификата, которые видит фронт (для того же API)
@@ -213,6 +227,8 @@ class Front:
     async def stop(self):
         """Остановка без ожиданий: слушатель закрыт, обработчики отменены — туннель может ждать
         upstream хоть вечно, ожидать его закрытия нельзя (wait_closed ждал бы все соединения)."""
+        if self.stations is not None:
+            self.stations.unsubscribe(self._station_identified)
         server, self._server = self._server, None
         if server is not None:
             server.close()
@@ -231,6 +247,7 @@ class Front:
             tasks, self._tasks = self._tasks, set()
         self.connections.clear()
         self.peers.clear()
+        self.tunnel_peers.clear()
 
     async def _connection(self, reader, writer):
         task = asyncio.current_task()
@@ -238,16 +255,22 @@ class Front:
             self._tasks.add(task)
         self.connections.add(writer)
         peer_key = None
+        peer_ip = None
         upstream_reader = upstream_writer = None
         try:
             name, buffered = await peek_tls_sni(reader)
             if name is None and not buffered.startswith(b"\x16"):
                 return  # не TLS (не handshake-запись) — тихо закрыть: handshake колонки не состоялся
+            peer = writer.get_extra_info("peername")
+            peer_ip = normalize(peer[0]) if peer else ""
             # TLS без SNI — тоже эмулятор: сертификат по умолчанию
             mode, off, extra = self._policy()
-            decision = self._decision(name, mode, off, extra)
+            decision = self._decision(name, mode, off, extra, peer_ip)
+            # колонке этот домен отдал бы эмулятор, а клиент не колонка — настоящий Яндекс
+            bypass = decision != "splice" and self._decision(name, mode, off, extra) == "splice"
             if decision == "block":
-                self._note_seen(name)
+                if not bypass and not is_auth_host(name):
+                    self._note_seen(name)
                 log_event("warning", "tls", f"Домен {name} не обслуживается — соединение отклонено",
                           host=name, mode=mode)
                 return  # TLS не состоялся; поток закроет finally
@@ -260,13 +283,16 @@ class Front:
                     peer_key = (outgoing[0], outgoing[1], self.internal_port)
                     self.peers[peer_key] = original  # реальный адрес колонки для dispatcher.client_ip
             else:
-                if not is_auth_host(name):
+                if not bypass and not is_auth_host(name):
                     # хосты авторизации обходят политику (туннель всегда) — «вне
                     # обслуживаемых» их не отмечаем: в пользовательский список их добавлять не нужно
                     self._note_seen(name)
-                upstream_reader, upstream_writer = await self._tunnel(name)
+                upstream_reader, upstream_writer = await self._tunnel(
+                    name, client=peer_ip if bypass else None)
                 if upstream_writer is None:
                     return  # причина уже в журнале
+                if bypass:
+                    self.tunnel_peers.setdefault(peer_ip, set()).add((writer, upstream_writer))
             upstream_writer.write(buffered)
             await upstream_writer.drain()
             await asyncio.gather(self._pump(reader, upstream_writer), self._pump(upstream_reader, writer))
@@ -275,6 +301,7 @@ class Front:
         finally:
             if peer_key is not None:
                 self.peers.pop(peer_key, None)
+            self._forget_tunnel(peer_ip, writer)
             for stream in (writer, upstream_writer):
                 if stream is None:
                     continue
@@ -294,11 +321,13 @@ class Front:
                 tuple(config.get("serve_off") or ()),
                 tuple(config.get("serve_extra") or ()))
 
-    def _decision(self, name, mode, off, extra):
+    def _decision(self, name, mode, off, extra, peer=None):
         """Сплайс — то, что эмулятор обслуживает: отсутствие SNI, IP, `.local`, обязательные
         домены (непокрытый сертификатом обязательный отклоняется — иначе эмуляция молча
         подменяется настоящим облаком), включённые дополнительные и пользовательский список
-        (при покрытии сертификатом). Прочее — по front_uncovered: "tunnel" | "block"."""
+        (при покрытии сертификатом). Прочее — по front_uncovered: "tunnel" | "block".
+        peer — адрес клиента: не колонка (station_peers) получает настоящий Яндекс и на
+        обслуживаемом домене, кроме доменов опознавания; None — решает как для колонки."""
         if not name:
             return "splice"  # SNI нет — решает aiohttp (сертификат по умолчанию)
         try:
@@ -313,12 +342,40 @@ class Front:
         if not self.sans:
             return "splice"  # сертификат не читается — всё сплайсом
         covered = cert_covers(name, self.sans)
+        passthrough = "block" if mode == "block" else "tunnel"
+        if peer is not None and self.stations is not None \
+                and not self.stations.intercept(peer, name, self._aliases()):
+            return passthrough  # не колонка — настоящий Яндекс
         if name in server_config.MANDATORY_DOMAINS:
             return "splice" if covered else "block"
         if covered and ((name in server_config.OPTIONAL_DOMAINS and name not in off)
                         or name in extra):
             return "splice"
-        return "block" if mode == "block" else "tunnel"
+        return passthrough
+
+    def _aliases(self):
+        """Алиасы хостов настроек (имя → настоящий хост): алиас домена опознавания — тоже вход."""
+        value = self.runtime.settings.get("aliases") if self.runtime is not None else None
+        return value if isinstance(value, dict) else {}
+
+    def _forget_tunnel(self, peer_ip, writer):
+        pairs = self.tunnel_peers.get(peer_ip)
+        if pairs is None:
+            return
+        for pair in [pair for pair in pairs if writer in pair]:  # копия: множество правится в цикле
+            pairs.discard(pair)
+        if not pairs:
+            self.tunnel_peers.pop(peer_ip, None)
+
+    def _station_identified(self, ip):
+        """Адрес опознан как колонка (station_peers): его открытые туннели к настоящему Яндексу
+        закрываются — переподключение колонки уже придёт эмулятору."""
+        for client, tunnel in self.tunnel_peers.pop(ip, ()):
+            for stream in (client, tunnel):
+                try:
+                    stream.close()
+                except Exception:  # noqa: BLE001
+                    pass
 
     def _note_seen(self, name):
         """Зафиксировать необслуживаемый домен: api/server-front покажет его с кнопкой
@@ -327,8 +384,10 @@ class Front:
             datetime.timezone.utc).isoformat(timespec="seconds")})
         entry["count"] += 1
 
-    async def _tunnel(self, name):
-        """Слепой туннель к настоящему адресу: внешний DNS, защита от петли, таймауты."""
+    async def _tunnel(self, name, client=None):
+        """Слепой туннель к настоящему адресу: внешний DNS, защита от петли, таймауты.
+        client — адрес клиента не колонки: событие журнала info вместо предупреждения
+        о необслуживаемом домене (домен обслуживается — просто не для этого клиента)."""
         try:
             answers = await self._resolve(name)
         except Exception as exc:  # noqa: BLE001 — DNS не ответил
@@ -351,6 +410,10 @@ class Front:
             if is_auth_host(name):  # ожидаемый туннель: политика/сертификат тут ни при чём
                 log_event("info", "tls", f"Домен {name} — хост авторизации: соединение идёт настоящему Яндексу",
                           host=name, ip=ip)
+                return reader, writer
+            if client:
+                log_event("info", "tls", f"Клиент не колонка — соединение к {name} идёт настоящему Яндексу",
+                          host=name, ip=ip, client=client)
                 return reader, writer
             expected = name in EXPECTED_TUNNEL_HOSTS or name.endswith(EXPECTED_TUNNEL_SUFFIXES)
             level = "info" if expected else "warning"

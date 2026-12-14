@@ -3,7 +3,7 @@
   const accountsRoot = document.getElementById('accounts');
   const devicesRoot = document.getElementById('devices');
   if (!accountsRoot || !devicesRoot) return;
-  let registry = null; // {users, devices, unassigned, sessions, activity}
+  let registry = null; // {users, devices, unassigned, sessions, activity, stationIps}
   let fetchSeq = 0;
   let fingerprint = ''; // снимок структуры (users+devices): изменился — перерисовать таблицу
 
@@ -18,7 +18,7 @@
     const seq = ++fetchSeq;
     const value = await api('identities');
     if (seq !== fetchSeq) return false;
-    registry = { users: value.users || [], devices: value.devices || [], unassigned: value.unassigned || [], sessions: value.sessions || [], activity: value.activity || {} };
+    registry = { users: value.users || [], devices: value.devices || [], unassigned: value.unassigned || [], sessions: value.sessions || [], activity: value.activity || {}, stationIps: value.station_ips || [] };
     return true;
   }
   const refresh = () => work(async () => { if (await fetchRegistry()) fingerprint = '', refreshDevices(); });
@@ -371,6 +371,48 @@
     return (live[0] && live[0].ip) || (registry.activity[device.sn] || {}).ip || '';
   };
 
+  // Перехват трафика: адрес устройства есть в реестре адресов колонок (его отметил опрос
+  // конфига или оператор) — «перехват вкл»; адрес известен, но не опознан — «ждёт опознавания»
+  const interceptOf = device => {
+    const entry = registry.stationIps.find(e => e.sn === device.sn);
+    return entry ? { on: true, ip: entry.ip, manual: !!entry.manual } : { on: false, ip: ipOf(device) };
+  };
+  const ipLine = device => {
+    const state = interceptOf(device);
+    return state.ip ? 'IP ' + state.ip + (state.on ? ' · перехват вкл' : ' · ждёт опознавания') : '';
+  };
+  // Снимок таблицы: структура (пользователи, устройства) и состояние перехвата — изменился, перерисовать
+  const snapshot = () => JSON.stringify({ u: registry.users, d: registry.devices, s: registry.devices.map(d => interceptOf(d).on) });
+  function stationDialog(device, ip) {
+    const { dialog, form } = dialogFrame('Считать колонкой · ' + device.name);
+    const label = node('label', 'IP-адрес колонки');
+    const input = node('input'); input.required = true; input.inputMode = 'decimal'; input.placeholder = 'Например, 192.0.2.10'; input.value = ip || '';
+    label.append(input); form.append(label);
+    const save = node('button', 'Включить перехват'); save.type = 'submit'; form.append(save);
+    const errLine = errorLine(form);
+    submitForm(form, errLine, async () => {
+      await api('station_ip', 'PUT', { ip: input.value.trim(), sn: device.sn, on: true });
+      dialog.close(); dialog.remove(); await afterChange(); message('Перехват включён для ' + input.value.trim() + '.');
+    });
+    openDialog(dialog);
+  }
+  function interceptButton(device) {
+    const state = interceptOf(device);
+    const b = node('button', state.on ? 'Забыть IP' : 'Считать колонкой'); b.type = 'button'; b.className = 'secondary';
+    b.title = state.on
+      ? 'Адрес считается колонкой — эмулятор отвечает на весь её трафик. Забыть: настоящий Яндекс, пока колонка снова не опознается'
+      : 'Считать адрес колонкой вручную: перехват включится сразу и без срока';
+    if (state.on) {
+      b.onclick = () => work(async () => {
+        await api('station_ip', 'PUT', { ip: state.ip, on: false });
+        await afterChange(); message('Адрес ' + state.ip + ' забыт — колонка опознается снова при опросе конфига.');
+      });
+    } else {
+      b.onclick = () => stationDialog(device, state.ip);
+    }
+    return b;
+  }
+
   function statusOf(device) {
     const live = sessionsOf(device);
     const act = registry.activity[device.sn];
@@ -467,6 +509,8 @@
     routeBody.append(node('br'), node('b', 'Голос в «Эмуляции» и «Вместе»'), document.createTextNode(' идёт на ws://<локальный домен> — в DNS сети настройте этот домен (Дополнительно → Сервер, по умолчанию alica.lan) на IP этого сервера.'));
     routeBody.append(node('br'));
     routeLine('Запись', 'журнал трафика устройства, в любом маршруте: «Включено» — каждый обмен (ответ эмулятора или Яндекса) и AAPI-сообщения; «Нет обработчиков» — только то, чего эмулятор не умеет обработать. Звук не пишется. Смена действует сразу. Журнал — «Эмулятор → Журнал».');
+    routeBody.append(node('br'));
+    routeLine('Перехват', 'эмулятор отвечает только колонкам — по адресу, с которого колонка опросила конфиг; компьютеры и телефоны получают настоящий Яндекс. Состояние видно у адреса устройства, «Считать колонкой» включает перехват вручную.');
     routeNote.append(routeSummary, routeBody);
     devicesRoot.append(routeNote);
     const bound = registry.devices.filter(d => d.user_id).length;
@@ -496,7 +540,7 @@
       const pic = node('img'); pic.className = 'thumb'; pic.title = modelTitle(parsed); pic.alt = '';
       applyPicture(pic, pictureChain(parsed));
       const about = node('span'); about.className = 'meta';
-      const ip = node('small'); ip.className = 'ip'; ip.textContent = ipOf(device) ? 'IP ' + ipOf(device) : '';
+      const ip = node('small'); ip.className = 'ip'; ip.textContent = ipLine(device);
       const modelLine = parsed ? parsed.name + (parsed.color ? ' · ' + parsed.color.label : '') : 'Неизвестная модель';
       about.append(node('b', modelLine), node('small', 'SN ' + device.sn), ip, node('small', device.name !== device.sn ? device.name : (device.device_ids[0] || '')));
       if ((device.state || {}).upstream_config_generation === 'new') {
@@ -530,6 +574,7 @@
       poll.title = 'Состояние колонки: будильники, таймеры, громкость, плеер';
       poll.onclick = () => stateDialog(device);
       actions.append(poll);
+      actions.append(interceptButton(device));
       const del = node('button', 'Удалить'); del.type = 'button'; del.className = 'secondary danger';
       del.title = 'Убрать из списка (с отвязкой); при следующем представлении устройства (WS или /get_sync_info) оно вернётся — непривязанным';
       del.onclick = () => work(async () => {
@@ -546,7 +591,7 @@
       empty.append(cell); tbody.append(empty);
     }
     table.append(tbody); devicesRoot.append(table);
-    fingerprint = JSON.stringify({ u: registry.users, d: registry.devices });
+    fingerprint = snapshot();
   }
 
   // Поллинг: структура не изменилась — только точечно обновляем индикаторы,
@@ -559,11 +604,11 @@
       const state = statusOf(device);
       dot.className = 'dot ' + state.cls; dot.title = state.text;
       const ip = row.querySelector('.meta .ip');  // IP меняется вместе со статусом — тоже на месте
-      if (ip) { const value = ipOf(device); ip.textContent = value ? 'IP ' + value : ''; }
+      if (ip) ip.textContent = ipLine(device);
     }
   }
   function refreshDevices() {
-    if (JSON.stringify({ u: registry.users, d: registry.devices }) !== fingerprint) renderDevices();
+    if (snapshot() !== fingerprint) renderDevices();
     else updateStatuses();
   }
   async function afterChange() { await fetchRegistry(); fingerprint = ''; refreshDevices(); }

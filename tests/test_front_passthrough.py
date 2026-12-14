@@ -87,8 +87,9 @@ async def start_real_tls_server(tmp_path, port):
     return await asyncio.start_server(handle, "127.0.0.2", port, ssl=context)
 
 
-async def start_front(runtime, tmp_path, resolve_map, extra_sans=()):
-    """Фронт + внутренний aiohttp на эфемерных портах; SNI-разбор и сплайс — как в бою."""
+async def start_front(runtime, tmp_path, resolve_map, extra_sans=(), station_peers=None):
+    """Фронт + внутренний aiohttp на эфемерных портах; SNI-разбор и сплайс — как в бою.
+    station_peers — реестр адресов колонок (без него фронт обслуживает всех, как колонок)."""
     cert, key = make_cert(tmp_path, "server", "example.test",
                           ("*.example.test", "example.test", *extra_sans))
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -107,7 +108,7 @@ async def start_front(runtime, tmp_path, resolve_map, extra_sans=()):
     await web.TCPSite(runner, "127.0.0.1", 0, ssl_context=context).start()
     internal_port = next(a[1] for a in runner.addresses if a not in before)
     port = free_port()
-    await front.start("127.0.0.1", port, internal_port, cert_path=cert)
+    await front.start("127.0.0.1", port, internal_port, cert_path=cert, station_peers=station_peers)
 
     async def fake_resolve(name):
         return resolve_map.get(name, [])

@@ -1,6 +1,6 @@
 # Архитектура эмулятора Алисы (alice-emulator)
 
-Версия: 2026-11-07. Нормативный обзор: границы, инварианты, потоки. Детали модулей — в [контрактах](contracts/); при расхождении с кодом это дефект кода или документа, его исправляют.
+Версия: 2026-12-05. Нормативный обзор: границы, инварианты, потоки. Детали модулей — в [контрактах](contracts/); при расхождении с кодом это дефект кода или документа, его исправляют.
 
 Карта компонентов, голосового хода и хранилищ — [architecture-map.svg](architecture-map.svg) (пересборка: `python tools/gen_architecture_map.py`).
 Карта сценариев — порядок выбора, поставщики ответа, фразы и ветвления каждого сценария — [scenario-map.svg](scenario-map.svg) (пересборка: `python tools/scenario_map.py`).
@@ -62,6 +62,7 @@
 | Владелец | Хранилище | Что хранит |
 |---|---|---|
 | `state_store.py` | `state/emulator.sqlite3` | meta, settings, users, devices, aliases, unassigned, executions, param_defs, param_values, scenario_data |
+| `station_peers.py` | `state/emulator.sqlite3` (ключ meta `station_peers`) | Адреса колонок — по ним фронт и диспетчер решают, перехватывать ли трафик |
 | `agent/service.py` | `state/agent.sqlite3` | Checkpoints LangGraph (история диалогов), память langmem |
 | `agent/ops.py` | `state/agent_ops.sqlite3` | Журнал прогонов (30 дней), дневной бюджет, промахи |
 | `agent/routines.py` | `state/routines.sqlite3` | Задания по расписанию |
@@ -145,6 +146,8 @@
 
 У каждого устройства свой `route_mode`, неизвестное устройство — `emulate`. Журнал трафика — отдельная опция `record`. Подробно — [routing](contracts/routing.md).
 
+Перехватывается только трафик колонок: фронт TLS и диспетчер решают по адресу клиента (`station_peers.py` — детектор «колонка или посторонний трафик»); компьютеры и телефоны получают настоящий Яндекс. Подробно — [routing](contracts/routing.md), «Перехват по адресу».
+
 | Режим | HTTP | WS |
 |---|---|---|
 | Эмуляция (`emulate`) | эмулятор | эмулятор |
@@ -179,7 +182,7 @@ agent: ответ готов → TTS заранее → async_reply.keep()
 | Протокол голоса и AAPI | [aapi](contracts/aapi.md), [uniproxy](contracts/uniproxy.md), [ws-handlers](contracts/ws-handlers.md) |
 | HTTP и Quasar | [http](contracts/http.md), [endpoints](contracts/endpoints.md), [quasar-config](contracts/quasar-config.md) |
 | Фронт TLS | [front](contracts/front.md) |
-| Маршруты и журнал трафика | [routing](contracts/routing.md) |
+| Маршруты, перехват по адресу, журнал трафика | [routing](contracts/routing.md) |
 | Плеер, громкость, директивы | [player](contracts/player.md), [station-media](contracts/station-media.md), [device-actions](contracts/device-actions.md) |
 | Сценарии и данные | [scenarios](contracts/scenarios.md), [providers](contracts/providers.md), [params-db](contracts/params-db.md), [coverage](contracts/coverage.md) |
 | Расширения и встроенные плагины | [extensions](contracts/extensions.md) |

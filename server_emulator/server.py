@@ -108,7 +108,8 @@ async def serve(app, state, config):
                     internal_port = next(a[1] for a in runner.addresses if a not in before)
                     await front.start(config["host"], port, internal_port,
                                       cert_path=server_config.resolve(state, config.get("cert")),
-                                      dns_servers=config.get("front_dns"))
+                                      dns_servers=config.get("front_dns"),
+                                      station_peers=runtime.station_peers)  # перехват — только колонки
                     runtime.client_peer = front.client_peer  # реальный адрес колонки для обработчиков
                 else:
                     await web.TCPSite(runner, config["host"], port, ssl_context=context).start()

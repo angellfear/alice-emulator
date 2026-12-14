@@ -31,6 +31,7 @@ from .aapi_handlers import has_handler as aapi_has_handler
 from . import smart_home  # noqa: F401  (реестр умного дома и обработчик TextInput-действия)
 from .voice import Conversation
 from .identity import IdentityRegistry, collect_device_id
+from .station_peers import StationPeers
 from .spoken import speakable
 from .quasar import QuasarBackend
 from . import actions
@@ -184,7 +185,10 @@ class Runtime:
         import itertools
         self.sequence = itertools.count(1)  # SequenceNumber ответов (реальный счётчик сервера)
         self.lock = asyncio.Lock()
-        self.identities = IdentityRegistry(self.directory, self.store)
+        # адреса колонок — детектор перехвата (фронт TLS и диспетчер); доверенные
+        # наблюдения реестра идентичностей отмечают в нём адрес соединения
+        self.station_peers = StationPeers(self.store)
+        self.identities = IdentityRegistry(self.directory, self.store, station_peers=self.station_peers)
         # установленные приложения колонок: SN → [{name, package, version_code}] из
         # состояния запроса (station_state, cap 39); колонка присылает список в каждом
         # запросе, своего ввода у эмулятора нет

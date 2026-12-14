@@ -121,6 +121,45 @@ def test_decision_table(tmp_path):
     assert front._decision("mobileproxy.passport.yandex.net", "block", (), ()) == "tunnel"
 
 
+def test_decision_by_client(tmp_path, monkeypatch):
+    """Перехват — только колонке: посторонний клиент получает настоящий Яндекс и на обслуживаемом
+    домене, кроме доменов опознавания; адрес самого сервера — настоящий Яндекс без исключений;
+    loopback и неизвестный адрес решают как колонка; имя самого эмулятора, авторизация и домены
+    вне сертификата от адреса не зависят. Адреса фиктивные (192.0.2.0/24, 198.51.100.0/24,
+    203.0.113.0/24)."""
+    from server_emulator import station_peers
+    from server_emulator.station_peers import StationPeers
+    monkeypatch.setattr(station_peers, "_own_addresses", frozenset({"203.0.113.30"}))
+    peers = StationPeers()
+    peers.mark("192.0.2.10", sn="SN-PEER")
+    front = Front(Runtime(tmp_path))
+    front.stations = peers
+    front.sans = ("quasar.yandex.net", "rpc.alice.yandex.net", "uniproxy.alice.yandex.net",
+                  "push.yandex.ru", "iot.quasar.yandex.ru", "clck.yandex.net")
+    station, other, itself = "192.0.2.10", "198.51.100.20", "203.0.113.30"
+    # посторонний: обслуживаемый домен — настоящий Яндекс по политике (туннель или блок)
+    for host in ("iot.quasar.yandex.ru", "rpc.alice.yandex.net", "uniproxy.alice.yandex.net"):
+        assert front._decision(host, "tunnel", (), (), other) == "tunnel"
+        assert front._decision(host, "block", (), (), other) == "block"
+        assert front._decision(host, "tunnel", (), (), station) == "splice"
+    # домены опознавания — эмулятор для всех
+    assert front._decision("quasar.yandex.net", "block", (), (), other) == "splice"
+    assert front._decision("push.yandex.ru", "block", (), (), other) == "splice"
+    # списки для постороннего те же: выключенный дополнительный домен — по политике
+    assert front._decision("iot.quasar.yandex.ru", "tunnel", ("iot.quasar.yandex.ru",), (), other) == "tunnel"
+    # адрес самого сервера — настоящий Яндекс без исключений
+    assert front._decision("quasar.yandex.net", "tunnel", (), (), itself) == "tunnel"
+    assert front._decision("push.yandex.ru", "block", (), (), itself) == "block"
+    # loopback и адрес, которого фронт не знает, — как колонка
+    assert front._decision("rpc.alice.yandex.net", "tunnel", (), (), "127.0.0.1") == "splice"
+    assert front._decision("rpc.alice.yandex.net", "tunnel", (), (), "") == "splice"
+    assert front._decision("rpc.alice.yandex.net", "tunnel", (), ()) == "splice"
+    # от адреса не зависят: имя самого эмулятора, хосты авторизации, домен вне сертификата
+    assert front._decision("alica.lan", "tunnel", (), (), other) == "splice"
+    assert front._decision("passport.yandex.ru", "block", (), (), station) == "tunnel"
+    assert front._decision("strm-x.strm.yandex.net", "tunnel", (), (), station) == "tunnel"
+
+
 async def test_auth_hosts_tunnel_regardless_of_policy(tmp_path):
     """Хосты авторизации — всегда туннель настоящему Яндексу: режим «block» их не
     отклоняет, покрытие сертификатом и пользовательский список не делают их эмулятором

@@ -15,8 +15,13 @@ resolve DeviceId , IP клиента через client_peer и журнал rece
 промах — наверх с отметкой в «Без ответа». Что писать в журнал, решает не маршрут, а опция
 устройства «Запись»: local_handler определяет «есть ли обработчик» одной функцией
 для всех режимов.
+Кому отвечать, решает ещё детектор адресов колонок (station_peers): запрос не колонки —
+ПК, телефон — по имени Яндекса вне доменов опознавания уходит настоящему Яндексу
+(прозрачный проход, без регистрации устройства и без журнала); HTTP-порт фронт не
+охватывает, поэтому та же рамка стоит здесь.
 """
 import asyncio
+import ipaddress
 import json
 import logging
 import time
@@ -26,7 +31,7 @@ from multidict import CIMultiDict
 
 from .identity import collect_device_id
 from .endpoints import builtin_covers, clck_json_batch, empty_music_search, empty_save_suggest_history, empty_search_family, find_builtin, protobuf_string_field, remote_cache_prefix, startup_payload, CLCK_JSON_BATCHES
-from .front import is_auth_host
+from .front import is_auth_host, panel_host
 from . import push_channel
 from . import screensaver_settings
 from .quasar_replace import (SUPPORTED_CONFIG_GENERATION, apply_local_urls, apply_replacements, config_generation,
@@ -123,6 +128,38 @@ class Dispatcher:
         if alias.lower().startswith(('http://', 'https://')):
             return host.lower()  # полный upstream (тесты, кастомные сервера): хост устройства каноничен
         return (alias or host).lower()
+
+    def is_sync_info(self, host, path):
+        """Опрос конфига самой станцией (/get_sync_info на quasar.yandex.net) — в любом
+        маршруте заявка совпадает с соединением по построению: IP доверенный."""
+        return host == 'quasar.yandex.net' and (path or '').split('?', 1)[0] == '/get_sync_info'
+
+    def is_own_name(self, request):
+        """Запрос адресован самому эмулятору по имени: литеральный IP, имя локальной сети или
+        локальный домен (front.panel_host) — обслуживается всегда, кто бы ни подключился."""
+        from .quasar_rules import local_domain
+        name = (request.host or '').strip().strip('.')
+        if name.startswith('['):
+            name = name[1:].split(']', 1)[0]
+        else:
+            name = name.split(':', 1)[0]
+        if not name:
+            return True
+        try:
+            ipaddress.ip_address(name)
+            return True
+        except ValueError:
+            return panel_host(name, local_domain(self.runtime))
+
+    def station_traffic(self, request, host):
+        """Обслуживает ли эмулятор запрос. Детектор адресов колонок (station_peers.intercept):
+        адреса нет, loopback или колонка — эмулятор; адрес самого сервера — настоящий Яндекс;
+        прочие — эмулятор только на доменах опознавания. Имя самого эмулятора (IP, имя
+        локальной сети, локальный домен) обслуживается всегда, кто бы ни подключился."""
+        peers = self.runtime.station_peers
+        if peers.intercept(self.client_ip(request), host, self.runtime.settings.get('aliases') or {}):
+            return True
+        return self.is_own_name(request)  # читает server.json — только для трафика не колонки
 
     def local_handler(self, host, method, path):
         """Есть ли у эмулятора обработчик HTTP-запроса (host — канонический, path — без query).
@@ -496,6 +533,15 @@ class Dispatcher:
                 # как в остальных ветках пересылки — 502, а не 500 от aiohttp
                 # (дубль записи в журнал сервера); сбой наверхом уже записан forward.py
                 return web.json_response({'error': 'upstream_unavailable', 'detail': str(exc)[:200]}, status=502)
+        if upstream is not None and not self.station_traffic(request, canonical):
+            # не колонка (ПК, телефон) по имени Яндекса вне доменов опознавания — прозрачный
+            # проход настоящему Яндексу: без регистрации устройства и без журнала
+            target = upstream.target_for(request, host=host, path=path, websocket=is_ws)
+            try:
+                return await upstream.serve(request, target, host=host, path=path, journal=False,
+                                            device_sn=None, device_id=None)
+            except UpstreamError as exc:
+                return web.json_response({'error': 'upstream_unavailable', 'detail': str(exc)[:200]}, status=502)
         # Потоки музыки поставщика (storage/strm) колонка качает сама — прозрачный проход
         # во всех маршрутах, кроме «Прозрачно» (там и так наверх; в «Напрямую» иначе
         # остаётся «Без ответа» и трек не играет)
@@ -553,8 +599,11 @@ class Dispatcher:
             # Устройство наблюдается: колонка остаётся в реестре, маршрут виден и сменяем в UI.
             observed = None
             if device_id:
-                observed = runtime.identities.observe(device_id, source='header.x-uprx-device-id',
-                                                      ip=self.client_ip(request), register=True)
+                # опрос конфига — заявка самой станции: IP соединения доверенный и в «Прозрачно»
+                # (device_id она называет в query — так и подписываем канал опознания)
+                sync_info = self.is_sync_info(canonical, path or request.path)
+                observed = runtime.identities.observe(device_id, source='query.device_id' if sync_info else 'header.x-uprx-device-id',
+                                                      ip=self.client_ip(request), register=True, trusted=sync_info)
                 sn = observed['sn'] if observed else sn
             target = upstream.target_for(request, host=host, path=path, websocket=is_ws)
             if is_ws:
@@ -600,7 +649,7 @@ class Dispatcher:
         canonical_host = self.canonical_host(request, host)
         # /get_sync_info — свой конфиг-поллинг станции: заявка совпадает с
         # соединением по построению, её IP — доверенный (для маршрута по соединению)
-        sync_info_route = canonical_host == 'quasar.yandex.net' and (path or request.path) == '/get_sync_info'
+        sync_info_route = self.is_sync_info(canonical_host, path or request.path)
         # v9 §8: в /glagol/token query device_id — ЦЕЛЬ (токен другого устройства),
         # вызывающий определяется заголовками; цель resolve-only (не регистрируется
         # как наблюдение вызывающего). Вызывающий с заголовками — представление
