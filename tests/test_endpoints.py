@@ -6,7 +6,6 @@ import sqlite3
 
 import pytest
 from aiohttp import ClientSession
-from aiohttp.test_utils import TestClient
 
 from server_emulator.endpoints import EndpointCatalog
 from server_emulator.runtime import Runtime
@@ -391,77 +390,54 @@ async def test_builtin_silencers_and_dynamic_hosts(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_register_and_ota_v3(tmp_path):
-    """/register (hasCriticalUpdate из политик OTA), /tv/api/v3/updates — пустые коллекции,
-    /tv/api/v3/ota — {} при deny, свой объект при custom, прошивка каталога при allow."""
+async def test_register_has_critical_update_from_policy(tmp_path):
+    """/register — hasCriticalUpdate из политик OTA: custom с записями → true, иначе false."""
     from server_emulator.server import create_app
     from tests.conftest import listen
 
     runtime = Runtime(directory=tmp_path)
-    runtime.identities.mutate({"operation": "user", "id": "u1", "name": "U"})
-    runtime.identities.mutate({"operation": "device", "sn": "SN-1", "user_id": "u1",
-                               "device_ids": ["id-1"], "profile": {"platform": "chiron"}})
     runner, url = await listen(create_app(runtime=runtime))
-    FIRMWARE = {"url": "https://ota.s3.yandex.net/ota/chiron/firmware.bin",
-                "version_name": "5.1.9", "update_id": "upd-1", "md5_hash": "abc123",
-                "size": 12345, "priority": "FORCED"}
     try:
         async with ClientSession() as client:
             async with client.post(url + "/register?platform=chiron&firmware_version=5.1.8",
                                    headers={"Host": "quasar.yandex.net"}) as response:
                 assert response.status == 200
                 assert await response.json() == {"hasCriticalUpdate": False, "status": "ok"}
-            async with client.post(url + "/tv/api/v3/updates",
-                                   headers={"Host": "quasar.yandex.net"}) as response:
-                assert await response.json() == {"bundles": [], "updates": []}
-            async with client.get(url + "/tv/api/v3/ota",
-                                  headers={"Host": "quasar.yandex.net",
-                                           "x-yaquasarplatform": "chiron"}) as response:
-                assert response.status == 200
-                assert await response.json() == {}  # свежая база: политика deny, каталог пуст
         value = await runtime.updates.settings()
         value["policy"] = "custom"
-        value["custom"] = {"updates": [dict(FIRMWARE)]}
+        value["custom"] = {"updates": [{"url": "https://ota.s3.yandex.net/ota/chiron/firmware.bin",
+                                        "type": "ota", "version_code": 5000001246}]}
         await runtime.updates.save(value)
         async with ClientSession() as client:
-            async with client.get(url + "/tv/api/v3/ota",
-                                  headers={"Host": "quasar.yandex.net",
-                                           "x-yaquasarplatform": "chiron"}) as response:
-                assert await response.json() == FIRMWARE  # свой ответ целиком
             async with client.post(url + "/register?platform=chiron",
                                    headers={"Host": "quasar.yandex.net"}) as response:
                 assert (await response.json())["hasCriticalUpdate"] is True  # custom с записями
-        value = await runtime.updates.settings()
-        value["policy"] = "allow"
-        value["custom"] = {"updates": []}
-        await runtime.updates.save(value)
-        await runtime.updates.record({"id": "att-1", "ts": 0, "endpoint": "ota", "device_sn": None,
-                                "user_id": None, "device_id": None, "policy": "allow",
-                                "status": 200, "error": None, "ip": None},
-                               {"updates": [dict(FIRMWARE)]})
-        async with ClientSession() as client:
-            async with client.get(url + "/tv/api/v3/ota",
-                                  headers={"Host": "quasar.yandex.net",
-                                           "x-yaquasarplatform": "chiron"}) as response:
-                body = await response.json()
-            assert body["url"] == FIRMWARE["url"]  # объект из каталога прошивок
-            assert body["version"] == "5.1.9" and body["md5_hash"] == "abc123"
-            assert body["priority"] == "FORCED" and body["size"] == 12345
-            async with client.get(url + "/tv/api/v3/ota",
-                                  headers={"Host": "quasar.yandex.net",
-                                           "x-yaquasarplatform": "yandexstation"}) as response:
-                assert await response.json() == {}  # для другой платформы записи нет
-        value = await runtime.updates.settings()
-        value["policy"] = "deny"
-        await runtime.updates.save(value)
-        async with ClientSession() as client:
-            async with client.get(url + "/tv/api/v3/ota",
-                                  headers={"Host": "quasar.yandex.net",
-                                           "x-yaquasarplatform": "chiron"}) as response:
-                assert await response.json() == {}  # deny глушит и каталог
     finally:
         await runner.cleanup()
         await runtime.close()
+
+
+def test_ota_v3_endpoints_belong_to_updates(tmp_path):
+    """Ветка v3 — эндпоинты OTA (владелец updates), не встроенные ответы Квазара."""
+    from server_emulator.endpoints import system_entries
+    from server_emulator.updates import ENDPOINTS
+
+    system = system_entries({("POST", "/register")}, ENDPOINTS)
+    data = EndpointCatalog(tmp_path).public(system)
+    owned = {(e["method"], e["path"]) for e in data["endpoints"] if e.get("owner") == "updates"}
+    assert {("POST", "/tv/api/v3/updates"), ("GET", "/tv/api/v3/ota"), ("GET", "/tv/api/v3/quota"),
+            ("GET", "/tv/api/v3/settings")} <= owned
+    assert not any(e["path"].startswith("/tv/api/v3") and e.get("owner") == "quasar-http"
+                   for e in data["endpoints"])
+    assert all("empty" not in e and "hidden" not in e for e in data["endpoints"])  # служебные поля наружу не идут
+    # второй префикс (/api/v3): в списке нет, промах по нему — описанный, JSON-эндпоинт не создать
+    assert not any(e["path"].startswith("/api/v3/") for e in data["endpoints"])
+    catalog = EndpointCatalog(tmp_path / "endpoints")
+    catalog.note_miss("quasar.yandex.net", "GET", "/api/v3/ota", "", b"", "")
+    catalog.note_miss("quasar.yandex.net", "GET", "/api/v3/unknown", "", b"", "")
+    assert [m["path"] for m in catalog.public(system)["misses"]] == ["/api/v3/unknown"]
+    with pytest.raises(ValueError):
+        catalog.upsert(endpoint(host="quasar.yandex.net", method="GET", path="/api/v3/ota"), system)
 
 
 def test_catalog_skips_miss_4xx_but_keeps_it_visible(tmp_path):

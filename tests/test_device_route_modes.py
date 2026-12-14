@@ -550,6 +550,48 @@ async def test_proxy_route_intercepts_ota(tmp_path):
         await runtime.close()
 
 
+async def test_proxy_route_intercepts_ota_v3(tmp_path):
+    """Ветка v3 перехватывается в «Прозрачно» наравне с v4: опрос прошивки и A/B-обновления —
+    ответ по политике, апстрим маршрута не вызван."""
+    from urllib.parse import urlsplit
+    runtime = Runtime(tmp_path)
+    value = await runtime.updates.settings()
+    value['policy'] = 'deny'
+    await runtime.updates.save(value)
+    served, fetches = [], []
+    upstream_runner, port = await start_upstream(served)
+    alias_upstream(runtime, port)
+    registry(runtime)
+    set_route(runtime, "SN-UP", "proxy")
+
+    async def original(url, method, headers, body):
+        fetches.append((method, urlsplit(url).path))
+        return 200, {"Content-Type": "application/json"}, b'{"url": "https://cdn.example/ota.zip", "version": 5000001712}'
+
+    runtime.update_fetch = original
+    runner, url = await listen(create_app(runtime=runtime))
+    try:
+        async with ClientSession() as client:
+            headers = {"Host": "quasar.yandex.net", "x-yaquasarplatform": "chiron"}
+            async with client.get(url + "/tv/api/v3/ota?device_id=up-id", headers=headers) as response:
+                assert await response.json() == {}  # политика deny, не ответ Яндекса
+            async with client.get(url + "/tv/api/v3/quota?device_id=up-id", headers=headers) as response:
+                assert await response.json() == {}
+            async with client.post(url + "/tv/api/v3/updates?device_id=up-id", headers=headers, json={}) as response:
+                assert await response.json() == {"bundles": [], "updates": []}
+            async with client.get(url + "/api/v3/settings?device_id=up-id", headers=headers) as response:
+                assert await response.json() == {}  # второй префикс обновлятора — тот же перехват
+            assert fetches == [("GET", "/tv/api/v3/ota"), ("GET", "/tv/api/v3/quota"), ("POST", "/tv/api/v3/updates"),
+                               ("GET", "/tv/api/v3/settings")]  # второй префикс — оригинал по маршруту настоящего сервера
+            assert served == []  # апстрим «Прозрачно» не вызван
+            inventory = await runtime.updates.inventory(sn="SN-UP")
+            assert sorted(a["endpoint"] for a in inventory["attempts"]) == ["firmware_v3", "ota_v3", "quota_v3", "settings_v3"]
+    finally:
+        await upstream_runner.cleanup()
+        await runner.cleanup()
+        await runtime.close()
+
+
 async def test_xiva_push_channel_routes_by_mode(tmp_path):
     """Пуш-канал xiva на локальном домене (pushd.xivaSubscribeUrl = ws://alica.lan/...):
     «Прозрачно» и «Вместе» — мост к настоящему push.yandex.ru (кадры отдаёт настоящий

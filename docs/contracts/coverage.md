@@ -34,11 +34,17 @@ Baseline тестов: `python -m pytest -q` → **61 passed**.
 | Endpoint | observed | source | tested | device-tested | unsupported |
 |---|---|---|---|---|---|
 | POST quasar /tv/api/v4/updates (list) | да | updates.py | test_updates | нет записи | — |
+| POST quasar /tv/api/v3/updates (list) | да (/api/v3) | updates.py | test_updates, test_device_route_modes | нет записи | — |
+| GET quasar /tv/api/v3/ota (firmware) | да (/api/v3) | updates.py | test_updates, test_device_route_modes | нет записи | — |
+| GET quasar /tv/api/v3/quota (quota) | нет | updates.py | test_updates, test_device_route_modes | нет записи | — |
+| GET quasar /tv/api/v3/settings (settings) | да (/api/v3) | updates.py | test_updates, test_device_route_modes | нет записи | — |
 | GET /check_updates (check) | да | updates.py | test_updates | нет записи | — |
 | GET /allow_update | да | updates.py | test_updates | нет записи | — |
 | GET /confirm_update | да | updates.py | test_updates | нет записи | — |
 | Политики allow/deny/custom + per-SN | да | updates.py | test_updates (deny/custom/allow) | нет записи | — |
 | Сбор URL прошивок (attempts/urls/sightings) | да | updates.py | test_updates | нет записи | — |
+
+Ветка v3 — обновлятор старых прошивок: в живом трафике наблюдён второй префикс (`/api/v3`), форматы ответов — из разбора кода обновлятора старого recovery-пакета (http.md §2).
 
 Примечание: режим `upstream_observation off` (полный запрет обращения к Яндексу, C02) пока отсутствует — при любой политике, кроме явного deny-ответа, происходит реальное обращение к upstream.
 

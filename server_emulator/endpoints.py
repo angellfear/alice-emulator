@@ -49,18 +49,23 @@ def category_of(item):
 
 def system_entries(quasar_routes, update_endpoints):
     """Маршруты, которые обслуживают другие вкладки: видны в каталоге, не правятся
-    и не выключаются здесь (owner — вкладка-владелец)."""
+    и не выключаются здесь (owner — вкладка-владелец). Запись с hidden — тот же маршрут
+    под вторым именем (also): в списке не показывается, промах по нему — описанный."""
     entries = [{"id": "quasar" + path.replace("/", "."), "category": "quasar", "owner": "quasar-http",
                 "host": "quasar.yandex.net", "method": method, "path": path, "enabled": True,
                 "title": method + " " + path, "readonly": True,
                 "notes": "Встроенная логика Квазара: настраивается во вкладке «Квазар»."}
                for method, path in sorted(quasar_routes, key=lambda r: r[1])]
-    entries += [{"id": "updates." + e["id"], "category": "updates", "owner": "updates",
+    for e in update_endpoints:
+        entry = {"id": "updates." + e["id"], "category": "updates", "owner": "updates",
                  "host": e["host"], "method": e["method"], "path": e["path"],
                  "enabled": e.get("enabled", True), "title": e["method"] + " " + e["path"],
                  "readonly": True,
                  "notes": "OTA (" + e.get("kind", "") + "): настраивается во вкладке «Обновления»."}
-                for e in update_endpoints]
+        entries.append(entry)
+        if e.get("also"):
+            entries.append({**entry, "id": entry["id"] + ".also", "path": e["also"],
+                            "title": e["method"] + " " + e["also"], "hidden": True})
     return entries
 
 
@@ -649,12 +654,14 @@ class EndpointCatalog:
             key = (item["host"].lower(), item["method"], item["path"])
             if key not in seen:
                 seen.add(key)
-                shown.append(item)
+                if not item.get("hidden"):
+                    shown.append(item)
         builtin = [e for e in builtin_entries()
                    if not any(e["host"].lower() == x["host"].lower() and e["method"] == x["method"]
                               and e["path"] == x["path"] for x in own + extension)]
         items = sorted(own + extension + shown + builtin, key=lambda e: (e["category"], e["host"], e["path"]))
         described = {(e["host"].lower(), e["method"], e["path"]) for e in items}
+        described |= {(e["host"].lower(), e["method"], e["path"]) for e in system if e.get("hidden")}
         misses = [dict(m, key=k) for k, m in self.misses().items()
                   if (m["host"], m["method"], m["path"]) not in described
                   and not builtin_covers(m["host"], m["method"], m["path"])]

@@ -1,6 +1,6 @@
 import json
 import pytest
-from aiohttp import ClientSession, web
+from aiohttp import ClientSession
 from server_emulator.runtime import Runtime
 from server_emulator.server import create_app
 from server_emulator.updates import Updates
@@ -51,6 +51,78 @@ async def test_custom_by_sn_failure_logged(tmp_path):
             assert not inventory['urls'] # custom OTA must not be presented as upstream discovery
             async with client.post(url+'/emulator/api/updates',json=config) as response:assert response.status==403
             async with client.get(url+'/emulator/api/updates?sn=SN1') as response:assert len((await response.json())['attempts'])==1
+    finally:await runner.cleanup()
+
+
+async def test_v3_branch_follows_policy_and_feeds_catalog(tmp_path):
+    """Ветка v3 (обновлятор старых прошивок): конфигурация, список, опрос прошивки и опрос
+    A/B-обновления обслуживаются как v4 — оригинал запрашивается при любой политике, ответ
+    по политике. Второй префикс обновлятора (/api/v3) — те же эндпойнты."""
+    from urllib.parse import urlsplit
+    runtime=Runtime(tmp_path)
+    calls=[]
+    FIRMWARE={'url':'https://cdn.example/chiron/ota/user/u/5000001712.zip','version':5000001712,'priority':'FORCED',
+              'size':1344369329,'md5_hash':'fd981bf007484e236f61c07001d46f9b'}
+    async def upstream(url,method,headers,body):
+        calls.append((method,urlsplit(url).path))
+        name=urlsplit(url).path.rsplit('/',1)[1]
+        payload=FIRMWARE if name=='ota' else {} if name in ('quota','settings') else \
+            {'updates':[{'package_name':'com.yandex.io.sdk','app_name':'sdk','url':'https://cdn.example/apk/1/sdk-1.apk','type':'app','version_code':1}]}
+        return 200,{'Content-Type':'application/json'},json.dumps(payload).encode()
+    runtime.update_fetch=upstream
+    runner,url=await listen(create_app(runtime=runtime))
+    try:
+        async with ClientSession() as client:
+            host={'Host':'quasar.yandex.net','X-YaQuasarDeviceId':'id-old','x-yaquasarplatform':'chiron'}
+            # deny (по умолчанию): пустые ответы настоящего сервера, оригинал запрошен — каталог пополняется
+            async with client.get(url+'/tv/api/v3/settings',headers=host) as response:
+                assert await response.json()=={}  # без overrides — настройки сборки обновлятора
+            async with client.post(url+'/tv/api/v3/updates',headers=host,json={'device_id':'id-old','installed_apps':[]}) as response:
+                assert await response.json()=={'bundles':[],'updates':[]}
+            async with client.get(url+'/tv/api/v3/ota',headers=host) as response:
+                assert await response.json()=={}
+            async with client.get(url+'/tv/api/v3/quota',headers=host) as response:
+                assert await response.json()=={}
+            assert calls==[('GET','/tv/api/v3/settings'),('POST','/tv/api/v3/updates'),
+                           ('GET','/tv/api/v3/ota'),('GET','/tv/api/v3/quota')]
+            catalog={i['url']:i['metadata'] for i in (await runtime.updates.inventory())['catalog']}
+            assert catalog[FIRMWARE['url']]=={'type':'ota','priority':'FORCED','size':1344369329,
+                                              'md5_hash':'fd981bf007484e236f61c07001d46f9b','version_code':5000001712}
+            # custom: список — целиком, опрос прошивки — первый объект прошивки (не приложение)
+            value=await runtime.updates.settings();value['policy']='custom'
+            value['custom']={'updates':[
+                {'package_name':'com.yandex.io.sdk','app_name':'sdk','type':'app','version_code':2,'url':'https://cdn.example/apk/2/sdk-2.apk'},
+                {'url':'https://mine.example/ota/5000001289.zip','type':'ota','version_code':5000001289,'version_name':'5000001289','priority':'NORMAL'}]}
+            await runtime.updates.save(value)
+            async with client.post(url+'/tv/api/v3/updates',headers=host,json={}) as response:
+                assert [u['version_code'] for u in (await response.json())['updates']]==[2,5000001289]
+            async with client.get(url+'/tv/api/v3/ota',headers=host) as response:
+                body=await response.json()
+            assert body=={'url':'https://mine.example/ota/5000001289.zip','type':'ota','version_code':5000001289,
+                          'version_name':'5000001289','version':5000001289,'priority':'NORMAL'}  # version — код сборки
+            async with client.get(url+'/tv/api/v3/quota',headers=host) as response:
+                assert await response.json()=={}  # своего A/B-обновления нет
+            async with client.get(url+'/tv/api/v3/settings',headers=host) as response:
+                assert await response.json()=={}
+            # второй префикс обновлятора: те же ответы; оригинал — по маршруту настоящего сервера
+            calls.clear()
+            async with client.get(url+'/api/v3/ota',headers=host) as response:
+                assert (await response.json())['version']==5000001289
+            async with client.get(url+'/api/v3/settings',headers=host) as response:
+                assert await response.json()=={}
+            async with client.post(url+'/api/v3/updates',headers=host,json={}) as response:
+                assert len((await response.json())['updates'])==2
+            assert calls==[('GET','/tv/api/v3/ota'),('GET','/tv/api/v3/settings'),('POST','/tv/api/v3/updates')]
+            # allow: ответ настоящего сервера как есть; он недоступен — честный 502
+            value['policy']='allow';value['custom']={'updates':[]};await runtime.updates.save(value)
+            async with client.get(url+'/tv/api/v3/ota',headers=host) as response:
+                assert response.status==200 and await response.json()==FIRMWARE
+            async with client.get(url+'/tv/api/v3/settings',headers=host) as response:
+                assert response.status==200 and await response.json()=={}
+            async def fail(*args):raise OSError('down')
+            runtime.update_fetch=fail
+            async with client.get(url+'/tv/api/v3/ota',headers=host) as response:
+                assert response.status==502 and await response.json()=={'error':'update_upstream_unavailable'}
     finally:await runner.cleanup()
 
 

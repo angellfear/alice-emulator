@@ -157,7 +157,7 @@ Chromium отвергает подменный сертификат (`net_error 
 и QR-вход в настоящий Яндекс в реестре «Авторизация в сервисах»
 ([service-accounts.md](service-accounts.md)).
 
-## Встроенные ответы по образцу: register, OTA v3, телеметрия
+## Встроенные ответы по образцу: register, телеметрия
 
 Образец — код quasar-server; ответы встроенные (пользовательский эндпоинт перекрывает, кроме
 отмеченного), в «HTTP без эндпоинтов» не попадают:
@@ -165,8 +165,6 @@ Chromium отвергает подменный сертификат (`net_error 
 | Host | Endpoint | Ответ |
 |---|---|---|
 | quasar.yandex.net | `POST /register?platform=&firmware_version=` | `{hasCriticalUpdate: <из политик OTA>, status: "ok"}` — custom с записями → true, deny/allow/пустой custom → false |
-| quasar.yandex.net | `POST /tv/api/v3/updates` | `{bundles: [], updates: []}` |
-| quasar.yandex.net | `GET /tv/api/v3/ota` (заголовок x-yaquasarplatform) | `{}` или объект прошивки **только** из каталога прошивок эмулятора (`updates.firmware_for`, с учётом политики: deny → `{}`, custom → первый свой объект, allow → свежая запись каталога по платформе) |
 | rpc.alice.yandex.net | `POST /gproxy/push_events_batch` | 200, пусто, `application/x-protobuf` |
 | clck.yandex.net | `POST /quasar_metrics/write/batch` | 200, тело `0x0A 0x02 0x4F 0x4B` (protobuf field1="OK"), `application/x-protobuf` |
 | clck.yandex.net | `POST /quasar_metrics/write/json/batch`, `/smart_display_errors/write/json/batch`, `/quasar/write/json/batch` | массив `[{"ResponseStatus": "OK"}] × N` (N = длина присланного массива; не массив → 500) — диспетчер |
@@ -226,6 +224,8 @@ builtin/дальнейшая цепочка, запись остаётся на 
   в UI вместо кнопок ссылка на вкладку-владельца.
 - URL, который обслуживает вкладка «Квазар» или «Обновления», JSON-эндпоинтом не сохраняется (ValueError);
   системный маршрут показывается один раз — у того, кто его реально обслуживает (порядок dispatch: обновления → Квазар).
+- Маршрут под вторым именем (`also` у эндпоинта OTA — префикс `/api/v3` обновлятора, `hidden` в системной записи)
+  в список не попадает, но считается описанным: промах по нему не показывается, JSON-эндпоинт с таким URL не сохраняется.
 - Ответ: `{endpoints, categories, total, enabled}`; `total`/`enabled` считают только свои записи.
 
 ## Зафиксированные запросы и редактор-окно

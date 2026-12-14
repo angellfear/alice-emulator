@@ -26,15 +26,28 @@ module: "server_emulator/quasar.py"
 
 ## 2. OTA-обновления (updates.py)
 
-Endpoint'ы — фиксированный список в коде (`updates.ENDPOINTS`, не настройка): POST quasar /tv/api/v4/updates (kind=list), GET /check_updates (check), GET /allow_update (allow), GET /confirm_update (confirm); запрос уходит на тот же путь реального сервера.
+Endpoint'ы — фиксированный список в коде (`updates.ENDPOINTS`, не настройка); запрос уходит на тот же путь реального сервера `quasar.yandex.net`. Обновлятор станции знает две ветки: v4 — один список на всё; v3 — обновлятор старых прошивок: приложения списком, прошивка, A/B-обновление и конфигурация — отдельными опросами. Префикс ветки v3 — настройка самой сборки обновлятора (`/tv/api/v3` или `/api/v3`): оба обслуживаются одними эндпойнтами, запрос оригинала всегда уходит по `/tv/api/v3` — там настоящие маршруты сервера (на `/api/v3` он отвечает 404). Устройство и платформа — в заголовках `X-YaQuasarDeviceId`, `X-YaQuasarPlatform`, сборка — в `Build-Fingerprint` (без него сервер отвечает 400).
+
+| Endpoint | kind | deny | custom |
+|---|---|---|---|
+| POST /tv/api/v4/updates | list | `{updates:[]}` | сохранённый объект целиком |
+| POST /tv/api/v3/updates | list | `{bundles:[],updates:[]}` | сохранённый объект целиком |
+| GET /tv/api/v3/ota | firmware | `{}` | первый объект прошивки (не `type: app`) списка — с `version` = `version_code` |
+| GET /tv/api/v3/quota | quota | `{}` | `{}` — своего A/B-обновления нет |
+| GET /tv/api/v3/settings | settings | `{}` | `{}` — без overrides, настройки сборки обновлятора |
+| GET /check_updates | check | `{hasUpdate:false}` | `{hasUpdate:<есть записи>, update?:<первая>}` |
+| GET /allow_update | allow | `{allow:false}` | `{allow:<есть записи>}` |
+| GET /confirm_update | confirm | `{status:blocked}` | `{status:ok}` |
+
+Тело списка: `{installed_apps:[{package_name,version_code,version_name}]}` (v3 — с `device_id`). Ответ списка — `{updates:[…],installs:[…]}`; запись: `type` (`app` — нет поля тоже `app`; `ota` — прошивка; пустая строка — установка), `package_name` и `app_name` (для приложения обязательны), `version_code`, `version_name`, `url` (`download_url`), `size`, `md5_hash`, `bit_settings`, `priority` (`NORMAL` / `SOFT_FORCED` / `FORCED`; незнакомый — `NORMAL`), `changelog{title,description}`. `/tv/api/v3/ota` — прошивка одним объектом, код сборки в `version` (сверяется с версией устройства: не выше — «уже установлена»); `/tv/api/v3/quota` — то же с `type` (`ab_binary` / `ab_zip`) и `payload_properties{FILE_HASH,FILE_SIZE,METADATA_HASH,METADATA_SIZE}`. `/tv/api/v3/settings` — конфигурация обновлятора, объект «ключ → значение» (`autoCheckEnabled`, `updateFrequencyMin`, `nightIntervalStart`, `updatesV4Api` — переход на ветку v4, …): логические, числа и строки читаются как строки, тихая установка и retry — вложенные объекты; неизвестные ключи пропускаются, пустой объект — настройки сборки. Неизвестные поля ответов обновлятор пропускает.
 
 Поведение на запрос: политика per-SN (allow/deny/custom, override устройств); при любом обращении к upstream запрос помечается `X-Alice-Update-Probe: 1` (защита от петли), ответ ≤8 MiB, все найденные URL прошивок пишутся в updates.sqlite3 (attempts/urls/sightings) без credentials.
 
-- deny → `{updates:[]}` / `{hasUpdate:false}` / `{allow:false}` / `{status:blocked}` (200), оригинал сохраняется в capture.
-- custom → сохранённый список updates (URL-валидация, без credentials/fragment).
+- deny → пустой ответ настоящего сервера этого эндпойнта (таблица, 200), оригинал сохраняется в capture.
+- custom → по роду эндпойнта (таблица) из сохранённого списка updates (URL-валидация, без credentials/fragment).
 - allow → ответ реального upstream; при недоступности `update_upstream_unavailable`.
 - Loop-защита: повторный вход probe → 508 `update_probe_loop`.
-- Каталог (вкладка «Обновления») делится по `type` записи ответа: «Прошивки» (`ota`) и «Приложения» (`app` — APK, имя пакета из имени файла, группы по сборке прошивки).
+- Каталог (вкладка «Обновления») делится по `type` записи ответа: «Прошивки» (`ota`) и «Приложения» (`app` — APK, имя пакета из имени файла, группы по сборке прошивки); объект `/tv/api/v3/ota` попадает в «Прошивки» с `type: ota` и `version_code` из `version`.
 
 Тесты: test_updates (deny всё же наблюдает URL, custom per-SN, allow сохраняет статус). Ограничение: режима `upstream_observation off` (полный запрет) ещё нет — C02.
 

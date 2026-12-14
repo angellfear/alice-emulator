@@ -26,13 +26,28 @@ log = logging.getLogger(__name__)
 
 
 # Эндпойнты проверки обновлений, которые перехватывает эмулятор (запрос уходит на
-# https://host+path реального сервера, ответ — по политике устройства)
+# https://host+path реального сервера, ответ — по политике устройства). kind:
+# list — список (updates/installs), firmware — объект прошивки, quota — объект
+# A/B-обновления, settings — конфигурация обновлятора, check/allow/confirm — прежний
+# протокол. v3 — обновлятор старых прошивок: приложения списком, прошивка, A/B-обновление
+# и конфигурация — отдельными опросами; v4 — всё одним списком.
 ENDPOINTS = [
     {'id':'ota','host':'quasar.yandex.net','path':'/tv/api/v4/updates','method':'POST','kind':'list'},
+    # ветка v3: also — второй префикс обновлятора (настройка сборки); настоящий сервер держит
+    # маршруты под /tv/api/v3, наверх уходит по нему
+    {'id':'ota_v3','host':'quasar.yandex.net','path':'/tv/api/v3/updates','also':'/api/v3/updates','method':'POST','kind':'list',
+     'empty':{'bundles':[],'updates':[]}},  # пустой список v3 — с bundles
+    {'id':'firmware_v3','host':'quasar.yandex.net','path':'/tv/api/v3/ota','also':'/api/v3/ota','method':'GET','kind':'firmware'},
+    {'id':'quota_v3','host':'quasar.yandex.net','path':'/tv/api/v3/quota','also':'/api/v3/quota','method':'GET','kind':'quota'},
+    {'id':'settings_v3','host':'quasar.yandex.net','path':'/tv/api/v3/settings','also':'/api/v3/settings','method':'GET','kind':'settings'},
     {'id':'legacy','host':'quasar.yandex.net','path':'/check_updates','method':'GET','kind':'check'},
     {'id':'allow','host':'quasar.yandex.net','path':'/allow_update','method':'GET','kind':'allow'},
     {'id':'confirm','host':'quasar.yandex.net','path':'/confirm_update','method':'GET','kind':'confirm'},
 ]
+BLOCKED = {'list':{'updates':[]},'check':{'hasUpdate':False},'allow':{'allow':False},
+           'confirm':{'status':'blocked'},'firmware':{},'quota':{},'settings':{}}  # ответ запрета по роду
+URL_KEYS = ('url','download_url','update_url','firmware_url')
+META_KEYS = ('type','priority','size','version_code','version_name','update_id','md5_hash','sha256')
 
 # Тип-символ SN → платформа (тот же формат, что DeviceKit в ui/devices_common.js)
 SN_PLATFORMS = {'C':'chiron','X':'yandexstation_2','U':'yandexmidi','L':'blackthorn','T':'magritte',
@@ -52,6 +67,18 @@ def platform_of(device):
     if sn.startswith('FF98'):
         return 'yandexmini'
     return SN_PLATFORMS.get(sn[:1], '') if len(sn) in (14, 32) else ''
+
+
+def firmware_object(item):
+    """Объект прошивки в форме /tv/api/v3/ota и /tv/api/v3/quota: обновлятор старых
+    прошивок читает `version` — числовой код сборки, сверяет с версией устройства
+    (ниже или равен — «уже установлена»); `version_code` списка он не читает."""
+    if not isinstance(item,dict):
+        return {}
+    firmware=dict(item)
+    if not firmware.get('version') and firmware.get('version_code'):
+        firmware['version']=firmware['version_code']
+    return firmware
 
 
 def url_platforms(url,sns,devices):
@@ -212,7 +239,9 @@ class Updates:
         return await self.settings()
 
     def match(self,host,path,method):
-        return next((copy.deepcopy(e) for e in ENDPOINTS if e['host']==host.lower() and e['path']==path and e['method']==method),None)
+        """Эндпойнт по запросу или None (path — любой из имён эндпойнта)."""
+        return next((copy.deepcopy(e) for e in ENDPOINTS
+                     if e['host']==host.lower() and e['method']==method and path in (e['path'],e.get('also'))),None)
 
     @staticmethod
     async def fetch(url,method,headers,body):
@@ -226,11 +255,16 @@ class Updates:
 
     async def record(self,attempt,payload):
         found={}
+        firmware=any(e['id']==attempt.get('endpoint') and e['kind']=='firmware' for e in ENDPOINTS)
         def walk(value,metadata=None):
             if isinstance(value,dict):
-                meta={k:v for k,v in value.items() if k in ('type','priority','size','version_code','version_name','update_id','md5_hash','sha256')}
+                meta={k:v for k,v in value.items() if k in META_KEYS}
+                if firmware:  # ответ /tv/api/v3/ota — объект прошивки: код сборки в version
+                    meta={'type':'ota',**meta}
+                    if not meta.get('version_code') and isinstance(value.get('version'),int):
+                        meta['version_code']=value['version']
                 for k,v in value.items():
-                    if isinstance(v,str) and (k.lower() in ('url','download_url','update_url','firmware_url') or k.lower().endswith('_url')):
+                    if isinstance(v,str) and (k.lower() in URL_KEYS or k.lower().endswith('_url')):
                         try:self.validate_url(v)
                         except ValueError:continue
                         found[v]=meta
@@ -277,12 +311,8 @@ class Updates:
                                     device['sn'] if device else device_id)
         await self.record(attempt,payload)
         original=raw
-        if policy=='deny':
-            result={'updates':[]} if endpoint['kind']=='list' else {'hasUpdate':False} if endpoint['kind']=='check' else {'allow':False} if endpoint['kind']=='allow' else {'status':'blocked'}
-            status,raw=200,json.dumps(result).encode()
-            reply_headers={'Content-Type':'application/json'}
-        elif policy=='custom':
-            result=custom if endpoint['kind']=='list' else {'hasUpdate':bool(custom['updates']),**({'update':custom['updates'][0]} if custom['updates'] else {})} if endpoint['kind']=='check' else {'allow':bool(custom['updates'])} if endpoint['kind']=='allow' else {'status':'ok'}
+        if policy in ('deny','custom'):  # ответ по политике; оригинал сохраняется в capture
+            result=self.blocked(endpoint) if policy=='deny' else self.own(endpoint,custom)
             status,raw=200,json.dumps(result,ensure_ascii=False).encode()
             reply_headers={'Content-Type':'application/json'}
         elif error and not original:
@@ -346,30 +376,23 @@ class Updates:
             custom=settings.get('custom_devices',{}).get(device['sn'],custom)
         return policy,custom
 
-    async def firmware_for(self,platform):
-        """Объект прошивки платформы из каталога (свежая запись) — форма ответа /tv/api/v3/ota
-        (образец: {md5_hash, priority, size, update_id, url, version}); только записанные
-        поля, записи для платформы нет — {} (ничего не выдумываем)."""
-        platform=str(platform or '').strip()
-        if not platform:
-            return {}
-        db = await self.connect()
-        rows=await (await db.execute('SELECT url, metadata FROM urls ORDER BY last_seen DESC LIMIT 500')).fetchall()
-        per_url={}
-        for r in await (await db.execute('SELECT s.url, a.device_sn AS device_sn FROM sightings s '
-                                         'JOIN attempts a ON a.id=s.attempt_id WHERE a.device_sn IS NOT NULL')).fetchall():
-            per_url.setdefault(r['url'],[]).append(r['device_sn'])
-        for row in rows:
-            if platform not in url_platforms(row['url'],per_url.get(row['url'],[]),[]):
-                continue
-            try:meta=json.loads(row['metadata'] or '{}')
-            except (ValueError,TypeError):meta={}
-            firmware={'url':row['url']}
-            for src,dst in (('md5_hash','md5_hash'),('priority','priority'),('size','size'),
-                            ('update_id','update_id'),('version_name','version'),('version_code','version')):
-                if meta.get(src) and dst not in firmware:
-                    firmware[dst]=meta[src]
-            return firmware
+    @staticmethod
+    def blocked(endpoint):
+        """Ответ запрета — пустой ответ настоящего сервера этого эндпойнта."""
+        return endpoint.get('empty') or BLOCKED[endpoint['kind']]
+
+    @staticmethod
+    def own(endpoint,custom):
+        """Свой ответ по роду эндпойнта из сохранённого списка updates: списку —
+        он целиком, опросу прошивки — первый объект прошивки (не приложение) в форме
+        v3, конфигурации обновлятора и A/B-обновлению — {} (своих нет)."""
+        items=(custom or {}).get('updates') or []
+        kind=endpoint['kind']
+        if kind=='list':return custom
+        if kind=='check':return {'hasUpdate':bool(items),**({'update':items[0]} if items else {})}
+        if kind=='allow':return {'allow':bool(items)}
+        if kind=='confirm':return {'status':'ok'}
+        if kind=='firmware':return firmware_object(next((i for i in items if i.get('type')!='app'),None))
         return {}
 
     async def inventory(self,sn=None,sns=None):

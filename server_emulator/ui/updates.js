@@ -60,7 +60,7 @@
     const policy=choice(panel,'Что выдавать устройству',options,ownPolicy()||'inherit');
     const label=el('label','Свой ответ с обновлением (JSON)'),custom=el('textarea');custom.rows=10;custom.className='code';custom.spellcheck=false;
     custom.value=JSON.stringify(ownCustom(),null,2);label.append(custom);panel.append(label);
-    const format=el('p','Формат: {"updates":[{"url":"https://…/ota.zip","version_code":5000001246,"version_name":"…","size":123,"type":"ota","priority":"OPTIONAL"}]}. Содержимое и контрольная сумма должны соответствовать файлу; панель ничего не скачивает и не устанавливает.','hint');
+    const format=el('p','Формат: {"updates":[{"url":"https://…/ota.zip","version_code":5000001246,"version_name":"…","size":123,"type":"ota","priority":"FORCED"}]}. Содержимое и контрольная сумма должны соответствовать файлу; панель ничего не скачивает и не устанавливает.','hint');
     panel.append(format);
     const syncCustom=()=>{label.hidden=format.hidden=policy.value!=='custom'};syncCustom();policy.onchange=syncCustom;
     const save=el('button','Сохранить');save.type='button';
