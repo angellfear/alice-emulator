@@ -41,7 +41,12 @@ from .ws_close import SocketCloser
 
 # AAPI-сообщения, на которые облако не отвечает (или выключенные настройками aapi_model/aapi_voice):
 # в очередь «Без ответа» не попадают.
-AAPI_NO_REPLY = {'Ack', 'StreamControl', 'TextInput', 'VoiceInput'}
+# MatchedUser — колонка сообщает, кого распознала (мультипользователь);
+# CapabilityUpdateState — подтверждение колонкой обновления capability
+# (таймеры, будильники, плеер): состояние колонки читается из её VoiceInput, тут отвечать нечем;
+# ContinueRequest — просьба продолжить потоковый ответ, обслуживается самим потоком.
+AAPI_NO_REPLY = {'Ack', 'StreamControl', 'TextInput', 'VoiceInput',
+                 'MatchedUser', 'CapabilityUpdateState', 'ContinueRequest'}
 
 ROOT = Path(__file__).resolve().parent
 log = logging.getLogger(__name__)
