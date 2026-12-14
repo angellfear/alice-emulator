@@ -343,6 +343,34 @@ async def test_ws_emulator_audio_not_recorded_aapi_and_unknown_are(tmp_path):
         await stop(runtime, upstream_runner, runner)
 
 
+async def test_ws_text_frames_with_operation_are_xiva(tmp_path):
+    """Текстовый кадр с JSON-operation — не «неизвестный», а событие xiva с именем
+    операции (кадры push-канала: ping/subscribed); не-JSON текст остаётся unknown."""
+    runtime, calls, upstream_runner, runner, url = await start(tmp_path, "SN-X", "w-id")
+    set_record(runtime, "SN-X", "on")
+    try:
+        async with ClientSession() as client:
+            async with client.ws_connect(url + "/uni.ws", headers=WS_HEADERS) as ws:
+                sync = client_frame("SynchronizeStateRequest")  # опознание устройства
+                await ws.send_bytes(sync)
+                await asyncio.wait_for(ws.receive(), 3)
+                await ws.send_str('{"operation":"pong","message":""}')
+                await ws.send_str('{"operation":"subscribed","service":"messenger-prod"}')
+                await ws.send_str('[1,2,3]')  # JSON без operation — неизвестный
+                await asyncio.sleep(0.3)
+        items = await ws_records(runtime)
+        events = [(i["event"], i["key"]) for i in items]
+        assert ("xiva", "ws → xiva pong") in events
+        assert ("xiva", "ws → xiva subscribed") in events
+        assert ("unknown", "ws unknown →") in events
+        assert all(i["device_sn"] == "SN-X" for i in items)
+        pong = next(i for i in items if i["key"] == "ws → xiva pong")
+        card = await runtime.upstream.journal.item(pong["id"])
+        assert json.loads(card["request_body"].decode())["operation"] == "pong"
+    finally:
+        await stop(runtime, upstream_runner, runner)
+
+
 async def test_ws_emulator_misses_records_only_unhandled_events(tmp_path):
     runtime, calls, upstream_runner, runner, url = await start(tmp_path, "SN-W", "w-id")
     set_record(runtime, "SN-W", "misses")

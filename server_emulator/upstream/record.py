@@ -10,6 +10,7 @@ MessageId/RefMessageId и телом; прочие кадры — запись �
 """
 from __future__ import annotations
 
+import json
 import logging
 import time
 import uuid
@@ -39,6 +40,19 @@ def decode_aapi(raw, direction):
             .FromString(bytes(raw[len(AAPI_PREFIX):]))
     except Exception:  # noqa: BLE001 — битый protobuf: кадр не разобрать
         return None
+
+
+def parse_xiva(raw):
+    """Текстовый кадр push-канала xiva: JSON с operation → имя операции (ping, push,
+    subscribed…); None — не xiva (битый JSON, не объект, без operation)."""
+    try:
+        data = json.loads(bytes(raw).decode('utf-8'))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    operation = data.get('operation')
+    return operation if isinstance(operation, str) and operation else None
 
 
 def parse_aapi(raw, direction):
@@ -126,6 +140,14 @@ class WsTap:
             extra = {"ts": ts} if ts else {}
             body = {"request_body": raw, "request_size": len(raw)} if direction == C2S \
                 else {"response_body": raw, "response_size": len(raw)}
+            if info is None and not binary:
+                operation = parse_xiva(raw)
+                if operation is not None:  # кадр push-канала — событие по операции
+                    if mode == "on":
+                        self._open_if_needed()
+                        self._write(direction=direction, event="xiva",
+                                    key=f"ws {ARROW[direction]} xiva {operation}", **body, **extra)
+                    return
             if info is None:  # неизвестный кадр — как есть, только при полной записи
                 if mode == "on":
                     self._open_if_needed()
