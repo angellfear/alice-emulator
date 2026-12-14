@@ -214,7 +214,10 @@ class Runtime:
         self.catalog = Catalog(catalog_root or self.directory,  # catalog/ расширений
                                extension_dirs=lambda: self._extension_layers("catalog"))
         self.updates = Updates(self.directory,  # updates/ расширений
-                               extension_dirs=lambda: self._extension_layers("updates"))
+                               extension_dirs=lambda: self._extension_layers("updates"),
+                               # транспорт наверх подменяется после сборки upstream (update_fetch):
+                               # зависимость передаётся явно, резолвится в момент вызова
+                               fetch=lambda url, method, headers, body: self.update_fetch(url, method, headers, body))
         self.endpoints = EndpointCatalog(self.directory / "endpoints",  # каталог захваченных ответов
                                          extension_dirs=lambda: self._extension_layers("endpoints"))
         from .self_update import Service  # проверка релизов и статус для кнопки обновления
@@ -503,8 +506,24 @@ class Runtime:
         # проход наверх — резолвер внешнего DNS, пересылка HTTP и мост WS
         # + журнал трафика state/traffic.sqlite3. Правило пересылки — режимы маршрута
         # устройств: dispatcher.route_mode_for + upstream.target_for.
-        from .upstream import Upstream
+        from .upstream import Upstream, UpstreamError
         self.upstream = Upstream(self)
+
+        async def update_fetch(url, method, headers, body):
+            # Проверка обновлений ходит наверх через резолвер форвардера: системный DNS
+            # машины эмулятора указывает имена Яндекса на его фронт, и TLS-сертификат
+            # фронта проверку клиента не проходит (ClientConnectorCertificateError).
+            from yarl import URL
+            target = URL(url)
+            try:
+                status, up_headers, payload = await self.upstream.forwarder.http(
+                    method, url, headers, body, journal=False, host=target.host, path=target.path_qs)
+            except UpstreamError as exc:
+                # Updates.handle ловит ошибки сети своим except — переводим в тот же класс
+                raise ValueError(f"upstream: {exc}") from exc
+            return status, dict(up_headers), payload
+
+        self.update_fetch = update_fetch
 
     async def close(self):
         """Идемпотентная остановка общих ресурсов (клиент, фоновые задачи)."""

@@ -67,13 +67,19 @@ def url_platforms(url,sns,devices):
 
 
 class Updates:
-    def __init__(self, directory, extension_dirs=None):
+    def __init__(self, directory, extension_dirs=None, fetch=None):
         self.path = directory/'updates.sqlite3'
         self.extension_dirs = extension_dirs  # callable → [(origin, Path)] — слои updates/,
+        self._fetch = fetch  # (url, method, headers, body) → (status, headers, bytes); None — свой ClientSession
         self._poll_task = None
         upgrade_database(self.path, "updates")  # схема — базовая ревизия ветки updates
         self._db = None  # aiosqlite.Connection — открывается при первом обращении в цикле
         self._open_lock = asyncio.Lock()
+
+    async def _transport(self, url, method, headers, body):
+        """Наверх: подменяемый транспорт (резолвер форвардера), иначе свой ClientSession
+        с системным DNS — на машине эмулятора имена Яндекса указывают на его фронт."""
+        return await (self._fetch or self.fetch)(url, method, headers, body)
 
     async def connect(self):
         async with self._open_lock:
@@ -260,7 +266,7 @@ class Updates:
         status,raw,reply_headers,error=502,b'',{'Content-Type':'application/json'},None
         payload=None
         try:
-            status,reply_headers,raw=await (fetch or self.fetch)(target,endpoint['method'],real_headers,body)
+            status,reply_headers,raw=await (fetch or self._transport)(target,endpoint['method'],real_headers,body)
             try:payload=json.loads(raw)
             except (ValueError,UnicodeError):error='non_json_response' if raw else None
         except (ClientError,OSError,asyncio.TimeoutError,ValueError) as exc:
@@ -313,7 +319,7 @@ class Updates:
             try:
                 for row in await self.due_requests():
                     try:
-                        status,reply,raw=await self.fetch(row['target'],row['method'],json.loads(row['headers'] or '{}'),bytes(row['body'] or b''))
+                        status,reply,raw=await self._transport(row['target'],row['method'],json.loads(row['headers'] or '{}'),bytes(row['body'] or b''))
                         try:payload=json.loads(raw)
                         except (ValueError,UnicodeError):payload=None
                         attempt={'id':uuid.uuid4().hex,'ts':time.time(),'endpoint':row['endpoint'],
