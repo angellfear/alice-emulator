@@ -17,7 +17,7 @@ from tests.conftest import listen
 from tests.test_device_route_modes import alias_upstream, set_route, start_upstream
 from tests.test_front_passthrough import (REAL_BODY, make_cert, start_front, start_real_tls_server,
                                           stop_front, tls_exchange)
-from tests.test_front_policy import API, set_policy
+from tests.test_front_policy import set_policy
 
 
 class Peers(StationPeers):
@@ -188,7 +188,8 @@ async def test_get_sync_info_identifies_station_in_any_route(tmp_path):
                 assert (await response.json())["error"] == "device_not_assigned"
             assert peers.classify("127.0.0.1") == STATION
             assert runtime.identities.activity["SN-GATE"]["ip"] == "127.0.0.1"
-            assert peers.forget("127.0.0.1") is True
+            peers._entries["127.0.0.1"]["last"] = 0  # срок вышел — адрес снова не колонка
+            assert peers.classify("127.0.0.1") == OTHER
             set_route(runtime, "SN-GATE", "proxy")
             async with client.get(sync, headers=headers) as response:
                 assert (await response.json())["from"] == "upstream"  # «Прозрачно»: ответ Яндекса
@@ -203,29 +204,19 @@ async def test_get_sync_info_identifies_station_in_any_route(tmp_path):
 # --- панель ----------------------------------------------------------------------
 
 
-async def test_station_ip_api(tmp_path):
-    """API панели: список адресов колонок в снимке реестра; «считать колонкой» (вручную, без
-    срока) и «забыть» действуют сразу; не адрес — 400."""
+async def test_station_ips_in_snapshot(tmp_path):
+    """Снимок реестра несёт адреса колонок (по ним фронт и диспетчер решают, перехватывать
+    ли трафик); адрес записывает доверенный канал — вручную адрес больше не задаётся."""
     runtime = Runtime(tmp_path)
     runner, url = await listen(create_app(runtime=runtime))
     try:
         async with ClientSession() as client:
             async with client.get(url + "/emulator/api/identities") as response:
                 assert (await response.json())["station_ips"] == []
-            body = {"ip": "192.0.2.10", "sn": "SN-API", "on": True}
-            async with client.put(url + "/emulator/api/station_ip", headers=API, json=body) as response:
-                assert await response.json() == {"ip": "192.0.2.10", "station": True}
-            assert runtime.station_peers.intercept("192.0.2.10", "iot.quasar.yandex.ru") is True
+            runtime.station_peers.mark("192.0.2.10", sn="SN-API", source="query.device_id")
             async with client.get(url + "/emulator/api/identities") as response:
                 entry = (await response.json())["station_ips"][0]
-            assert (entry["ip"], entry["sn"], entry["manual"]) == ("192.0.2.10", "SN-API", True)
-            async with client.put(url + "/emulator/api/station_ip", headers=API,
-                                  json={"ip": "192.0.2.10", "on": False}) as response:
-                assert await response.json() == {"ip": "192.0.2.10", "station": False}
-            assert runtime.station_peers.intercept("192.0.2.10", "iot.quasar.yandex.ru") is False
-            async with client.put(url + "/emulator/api/station_ip", headers=API,
-                                  json={"ip": "не адрес", "on": True}) as response:
-                assert response.status == 400
+            assert (entry["ip"], entry["sn"], entry["source"]) == ("192.0.2.10", "SN-API", "query.device_id")
     finally:
         await runner.cleanup()
         await runtime.close()

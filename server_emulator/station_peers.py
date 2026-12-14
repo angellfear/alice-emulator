@@ -2,21 +2,19 @@
 
 Перехватывается только колонка — адрес, который отметил доверенный канал (тот же
 наблюдение, что пишет activity.ip в identity.py: опрос конфига, рукопожатие и sync
-голосового канала, запрос обновления), либо оператор из панели. Прочие клиенты — ПК,
-телефоны, ещё не опознанная колонка — получают настоящий Яндекс, кроме доменов
-опознавания ENTRY_HOSTS: на них колонка представляется (опрос конфига на
-quasar.yandex.net; подпись push-канала выдаёт тот же quasar.yandex.net, поэтому сам
-канал push.yandex.ru тоже ведёт в эмулятор — с настоящим сервисом локальная подпись
-не сходится). Адрес самого сервера — браузер оператора на машине эмулятора — не
-колонка: настоящий Яндекс без исключений. Loopback — тесты и панель на самом сервере:
-всегда эмулятор.
+голосового канала, запрос обновления). Прочие клиенты — ПК, телефоны, ещё не
+опознанная колонка — получают настоящий Яндекс, кроме доменов опознавания
+ENTRY_HOSTS: на них колонка представляется (опрос конфига на quasar.yandex.net;
+подпись push-канала выдаёт тот же quasar.yandex.net, поэтому сам канал push.yandex.ru
+тоже ведёт в эмулятор — с настоящим сервисом локальная подпись не сходится). Адрес
+самого сервера — браузер оператора на машине эмулятора — не колонка: настоящий Яндекс
+без исключений. Loopback — тесты и панель на самом сервере: всегда эмулятор.
 
 Детектор — две функции без побочных эффектов: classify(ip) → local | station | other и
 intercept(ip, host) → перехватывать ли. Запись — mark() (True, когда адрес только что
-стал колонкой; подписчики оповещены — фронт закрывает туннели этого пира) и forget().
-Хранение — meta StateStore, переживает перезапуск. У колонки один адрес: новый адрес
-устройства убирает прежний. Запись живёт STATION_IP_TTL_S после последнего опознания,
-ручная — без срока.
+стал колонкой; подписчики оповещены — фронт закрывает туннели этого пира). Хранение —
+meta StateStore, переживает перезапуск. У колонки один адрес: новый адрес устройства
+убирает прежний. Запись живёт STATION_IP_TTL_S после последнего опознания.
 """
 from __future__ import annotations
 
@@ -88,7 +86,7 @@ class StationPeers:
             address = normalize(ip)
             if address and isinstance(item, dict):
                 entries[address] = {key: item[key] for key in
-                                    ('sn', 'device_id', 'source', 'first', 'last', 'manual') if key in item}
+                                    ('sn', 'device_id', 'source', 'first', 'last') if key in item}
         return entries
 
     def _save(self, now, force=False):
@@ -101,7 +99,7 @@ class StationPeers:
         item = self._entries.get(ip)
         if not item:
             return False
-        return bool(item.get('manual')) or (now or time.time()) - float(item.get('last') or 0) <= STATION_IP_TTL_S
+        return (now or time.time()) - float(item.get('last') or 0) <= STATION_IP_TTL_S
 
     def classify(self, ip):
         """local — loopback (тесты, панель на самом сервере); station — адрес колонки;
@@ -135,44 +133,35 @@ class StationPeers:
             return False
         return _host(host) in self.entry_hosts(aliases)
 
-    def mark(self, ip, sn=None, device_id=None, source=None, manual=False):
-        """Адрес — колонка: его отметил доверенный канал (identity.observe) или оператор
-        (manual — без срока). True — адрес только что стал колонкой (был новым или
-        просроченным): подписчики оповещены. Loopback не хранится — он всегда эмулятор."""
+    def mark(self, ip, sn=None, device_id=None, source=None):
+        """Адрес — колонка: его отметил доверенный канал (identity.observe). True — адрес
+        только что стал колонкой (был новым или просроченным): подписчики оповещены.
+        Loopback не хранится — он всегда эмулятор."""
         text = normalize(ip)
         if not text or self.classify(text) == LOCAL:
             return False
         now = time.time()
         old = self._entries.get(text)
         was = self._fresh(text, now)
-        item = dict(old or {'first': now, 'manual': False})
+        item = dict(old or {'first': now})
         item.update({'sn': sn or item.get('sn'), 'device_id': device_id or item.get('device_id'),
-                     'source': source or item.get('source'), 'last': now,
-                     'manual': manual or bool(item.get('manual'))})
+                     'source': source or item.get('source'), 'last': now})
         self._entries[text] = item
-        # у колонки один адрес: новый убирает прежний (ручные записи — нет)
+        # у колонки один адрес: новый убирает прежний
         stale = [other for other, entry in self._entries.items()
-                 if other != text and sn and entry.get('sn') == sn and not entry.get('manual')]
+                 if other != text and sn and entry.get('sn') == sn]
         for other in stale:
             del self._entries[other]
         if not was:
             log_event("info", "tls", "Адрес опознан как колонка — перехват включён",
-                      ip=text, device_sn=sn, by=source or 'manual')
+                      ip=text, device_sn=sn, by=source or 'trusted')
             for listener in list(self._listeners):
                 listener(text)
         self._save(now, force=not was or bool(stale))
         return not was
 
-    def forget(self, ip):
-        """Адрес больше не колонка. True — запись была."""
-        text = normalize(ip)
-        if self._entries.pop(text, None) is None:
-            return False
-        self._save(time.time(), force=True)
-        return True
-
     def entries(self):
-        """Записи реестра для панели: [{ip, sn, device_id, source, first, last, manual}]."""
+        """Записи реестра для панели: [{ip, sn, device_id, source, first, last}]."""
         now = time.time()
         return [{'ip': ip, **entry} for ip, entry in sorted(self._entries.items()) if self._fresh(ip, now)]
 

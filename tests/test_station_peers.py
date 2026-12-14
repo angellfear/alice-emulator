@@ -53,8 +53,8 @@ def test_intercept_rules(tmp_path, monkeypatch):
         assert peers.intercept(SELF_IP, host) is False
     for host in ENTRY_HOSTS:
         assert peers.intercept(PC_IP, host) is True and peers.intercept(SELF_IP, host) is False
-    # домен опознавания руками оператора всё же становится колонкой (реестр важнее адреса сервера)
-    peers.mark(SELF_IP, sn="SN-B", manual=True)
+    # адрес самого сервера всё же становится колонкой по отметке доверенного канала (реестр важнее адреса сервера)
+    peers.mark(SELF_IP, sn="SN-B")
     assert peers.intercept(SELF_IP, "iot.quasar.yandex.ru") is True
     # адреса нет — отказывать не на чем: эмулятор
     assert peers.intercept("", "iot.quasar.yandex.ru") is True and peers.intercept(None, "x") is True
@@ -85,29 +85,27 @@ def test_mark_notifies_once_and_keeps_one_address_per_station(tmp_path):
     assert noted == [STATION_IP, STATION_IP_2]
     assert [entry["ip"] for entry in peers.entries()] == [STATION_IP_2]
     assert peers.classify(STATION_IP) == OTHER
-    # ручная запись чужого устройства на прежнем адресе не затрагивается
-    peers.mark(STATION_IP, sn="SN-MANUAL", manual=True)
+    # запись чужого устройства на прежнем адресе не затрагивается переносом SN-A
+    peers.mark(STATION_IP, sn="SN-MANUAL")
     peers.mark("192.0.2.12", sn="SN-A")
     assert peers.classify(STATION_IP) == STATION and peers.classify("192.0.2.12") == STATION
 
 
-def test_storage_ttl_and_forget(tmp_path):
+def test_storage_ttl(tmp_path):
     peers, store = make_peers(tmp_path)
     peers.mark(STATION_IP, sn="SN-A", source="query.device_id")
-    peers.mark(STATION_IP_2, sn="SN-M", manual=True)
+    peers.mark(STATION_IP_2, sn="SN-M")
     # переживает перезапуск: тот же store — другой экземпляр
     restored = StationPeers(store)
     assert restored.classify(STATION_IP) == STATION and restored.classify(STATION_IP_2) == STATION
     entry = next(item for item in restored.entries() if item["ip"] == STATION_IP)
-    assert (entry["sn"], entry["source"], entry["manual"]) == ("SN-A", "query.device_id", False)
-    # опознание старше срока — адрес больше не колонка; ручная запись срока не имеет
+    assert (entry["sn"], entry["source"]) == ("SN-A", "query.device_id")
+    # опознание старше срока — адрес больше не колонка
     restored._entries[STATION_IP]["last"] = time.time() - STATION_IP_TTL_S - 1
     assert restored.classify(STATION_IP) == OTHER and restored.classify(STATION_IP_2) == STATION
     assert [item["ip"] for item in restored.entries()] == [STATION_IP_2]
     # просроченный адрес опознаётся как новый: туннели пира закроются
     assert restored.mark(STATION_IP, sn="SN-A") is True
-    assert restored.forget(STATION_IP_2) is True and restored.forget(STATION_IP_2) is False
-    assert StationPeers(store).classify(STATION_IP_2) == OTHER
 
 
 def test_trusted_observation_marks_station(tmp_path):
@@ -127,4 +125,4 @@ def test_trusted_observation_marks_station(tmp_path):
     registry.observe("SN-NEW", ip="127.0.0.1", trusted=True)
     assert peers.entries() == [{"ip": STATION_IP, "sn": "SN-NEW", "device_id": "SN-NEW",
                                 "source": "query.device_id", "first": peers.entries()[0]["first"],
-                                "last": peers.entries()[0]["last"], "manual": False}]
+                                "last": peers.entries()[0]["last"]}]

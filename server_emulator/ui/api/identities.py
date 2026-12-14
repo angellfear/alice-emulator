@@ -88,24 +88,6 @@ async def record_mode(request, runtime, app):
     return web.json_response(await runtime.set_device_record_mode(value.get('sn'), value.get('mode')))
 
 
-@route("station_ip", methods=("PUT",))
-async def station_ip(request, runtime, app):
-    """Адрес колонки для перехвата: PUT {ip, sn?, on}. on=true — считать адресом колонки
-    (вручную, без срока; sn — необязательная привязка к устройству), on=false — забыть.
-    Решение принимает детектор station_peers: фронт TLS и диспетчер читают его на каждом
-    соединении — перезапуск не нужен."""
-    from ...station_peers import OTHER, normalize
-    value = await request.json()
-    ip = normalize(value.get('ip'))
-    if not ip:
-        raise ValueError('Нужен IP-адрес')
-    if value.get('on'):
-        runtime.station_peers.mark(ip, sn=str(value.get('sn') or '') or None, source='manual', manual=True)
-    else:
-        runtime.station_peers.forget(ip)
-    return web.json_response({'ip': ip, 'station': runtime.station_peers.classify(ip) != OTHER})
-
-
 @route("fetch_state", methods=("POST",))
 async def fetch_state(request, runtime, app):
     """Опрос состояния колонки: POST {sn} → SyncPush{GetDeviceState}, ожидание
