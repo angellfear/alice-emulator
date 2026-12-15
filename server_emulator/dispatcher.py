@@ -30,6 +30,7 @@ from aiohttp import web
 from multidict import CIMultiDict
 
 from .identity import collect_device_id
+from .catalog import app_info_package
 from .endpoints import builtin_covers, clck_json_batch, empty_music_search, empty_save_suggest_history, empty_search_family, find_builtin, protobuf_string_field, remote_cache_prefix, startup_payload, CLCK_JSON_BATCHES
 from .front import is_auth_host, panel_host
 from . import push_channel
@@ -168,8 +169,8 @@ class Dispatcher:
         обработчиком, скрипт — нет: запрос пишется в режиме «Нет обработчиков»."""
         runtime = self.runtime
         host = (host or '').lower()
-        if host == 'rpc.alice.yandex.net' and path == '/gproxy/get_app_catalog':
-            return True  # каталог приложений: ответ собирает эмулятор или отдаёт наблюдённый
+        if host == 'rpc.alice.yandex.net' and path in ('/gproxy/get_app_catalog', '/gproxy/get_app_info'):
+            return True  # каталог и карточка приложений: ответ собирает эмулятор или отдаёт наблюдённый
         if host == 'rpc.alice.yandex.net' and method == 'POST' and path == '/ats_client/register_user':
             return True  # регистрация ATS: 208 + uid пользователя (диспетчер)
         if screensaver_settings.handles(host, method, path):
@@ -249,6 +250,54 @@ class Dispatcher:
                 headers = {'Content-Type': 'application/json'}
         if output is None:  # режим own или merged без базы и кеша
             output = catalog.build_own(catalog.value.get('public_base_url'))
+        self.journal_emulated(request, host, path, started, device_sn, device_id,
+                              body or b'', status, headers, output)
+        return web.Response(status=status, body=output, headers=headers)
+
+    async def app_info_response(self, request, host, path, record=None, device_sn=None,
+                                device_id=None, body=None, started=None):
+        """get_app_info при любом маршруте устройства (те же режимы каталога direct/merged/own).
+        Своё приложение (package есть в каталоге) в режимах own/merged — ответ генерируется из
+        записи каталога (описание, иконка, версия, директива установки); остальное — живой ответ
+        Яндекса (мост upstream), распакованный на эмуляторе: данные всегда актуальны, кеш не
+        используется. Эмулятор всегда отдаёт свой сгенерированный ответ, а не захваченный
+        когда-то статический. Своего приложения нет в каталоге и Яндекс недоступен — честный 502."""
+        runtime = self.runtime
+        catalog = runtime.catalog
+        mode = catalog.value.get('mode', 'direct')
+        started = started or time.monotonic()
+        if body is None:
+            body = await request.read()
+        package = app_info_package(body)
+        own = next((a for a in catalog.apps() if a.get('package') == package), None) if package else None
+        output, status = None, 200
+        headers = {'Content-Type': 'application/x-protobuf'}
+        if own is not None and mode in ('own', 'merged'):
+            output = catalog.app_info(own, catalog.value.get('public_base_url'))
+        if output is None:  # чужое приложение (или direct) — живой Яндекс
+            target = runtime.upstream.target_for_host('rpc.alice.yandex.net', '/gproxy/get_app_info')
+            try:
+                _status, _headers_up, payload = await runtime.upstream.forwarder.http(
+                    request.method, target, request.headers, body or b'', journal=False,
+                    host='rpc.alice.yandex.net', path=path)
+                if _status == 200 and payload:
+                    if payload[:2] == bytes((0x1f, 0x8b)):
+                        import zlib
+                        inflater = zlib.decompressobj(31)
+                        payload = inflater.decompress(payload, 8 * 1024 ** 2 + 1)
+                        if len(payload) > 8 * 1024 ** 2 or not inflater.eof:
+                            raise ValueError('Информация о приложении превышает лимит')
+                    output = payload
+            except (UpstreamError, ValueError) as exc:
+                runtime.server_log.log('warning', 'http', 'Информация о приложении Яндекса не получена',
+                                       host='rpc.alice.yandex.net', error=str(exc)[:200])
+        if output is None:  # облака нет — своё из каталога, чужое честной ошибкой
+            if own is not None:
+                output = catalog.app_info(own, catalog.value.get('public_base_url'))
+            else:
+                status = 502
+                output = b'{"error":"app_info_unavailable"}'
+                headers = {'Content-Type': 'application/json'}
         self.journal_emulated(request, host, path, started, device_sn, device_id,
                               body or b'', status, headers, output)
         return web.Response(status=status, body=output, headers=headers)
@@ -629,6 +678,12 @@ class Dispatcher:
                                                        record=record,
                                                        device_sn=observed['sn'] if observed else sn,
                                                        device_id=device_id)
+            # карточка приложения — свои из каталога, чужие живым Яндексом
+            if canonical == 'rpc.alice.yandex.net' and (path or request.path) == '/gproxy/get_app_info':
+                return await self.app_info_response(request, canonical, path or request.path,
+                                                    record=record,
+                                                    device_sn=observed['sn'] if observed else sn,
+                                                    device_id=device_id)
             handled = upstream.record_mode(sn) == 'off' or self.local_handler(canonical, request.method, path or request.path)
             try:
                 return await upstream.serve(request, target, host=host, path=path,
@@ -696,6 +751,12 @@ class Dispatcher:
                                                    record=record,
                                                    device_sn=device['sn'] if device else sn,
                                                    device_id=device_id, body=body, started=started)
+        # карточка приложения — свои из каталога, чужие живым Яндексом
+        if canonical_host == 'rpc.alice.yandex.net' and (path or request.path) == '/gproxy/get_app_info':
+            return await self.app_info_response(request, canonical_host, path or request.path,
+                                                record=record,
+                                                device_sn=device['sn'] if device else sn,
+                                                device_id=device_id, body=body, started=started)
         if quasar_token_route:
             builtin = await runtime.quasar.handle(request.method, path or request.path, device, device_id, body,
                                             caller=caller, caller_id=caller_id, client_ip=self.client_ip(request),

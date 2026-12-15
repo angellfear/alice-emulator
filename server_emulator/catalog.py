@@ -77,6 +77,31 @@ def catalog_view(data):
 BASE_URL = 'https://rpc.alice.yandex.net'
 MODES = ('direct', 'merged', 'own')
 
+# Директива установки в ответе get_app_info (NAlice...TInstallExternalAppTypedCallback) —
+# та же, что присылает Яндекс; id приложения подставляется в поле 1 вложенного сообщения.
+INSTALL_TYPE_URL = 'type.googleapis.com/NAlice.NScenarios.NSmartDeviceExternalApp.TInstallExternalAppTypedCallback'
+INSTALL_METHOD = 'alice.apps.market.install'
+
+
+def install_directive(app_id):
+    """Директива установки приложения — каркас ответа Яндекса на get_app_info (поле 15),
+    с id приложения вместо яндексного. Структура сверена с записью каталога (RUTUBE)."""
+    inner = textfield(1, INSTALL_TYPE_URL) + textfield(2, textfield(1, app_id))
+    method = vint(2 * 8 + 0) + vint(2) + textfield(3, INSTALL_METHOD)
+    body = textfield(1, vint(405 * 8 + 2) + vint(0)) + textfield(4, textfield(1, inner) + textfield(2, method))
+    return textfield(1, textfield(2, b'')) + textfield(2, body)
+
+
+def app_info_package(body):
+    """Package из запроса get_app_info: поле 3 → поле 1 (имя пакета). Пустая строка — не разобрать."""
+    for n, k, v, _ in fields(body):
+        if n != 3 or k != 2:
+            continue
+        for f, t, w, _ in fields(v):
+            if f == 1 and t == 2:
+                return w.decode('utf-8', 'replace')
+    return ''
+
 
 class Catalog:
     def __init__(self,root,extension_dirs=None):
@@ -196,6 +221,28 @@ class Catalog:
         other=[a for a in apps if not a.get('section') or not any(a.get('section')==s['id'] for s in self.value.get('sections') or [])]
         out.append(textfield(1,textfield(3,'Другое')+(b''.join(textfield(2,self._record(a,base_url)) for a in other) if other else b'')))
         return b''.join(out)
+
+    def app_info(self,app,base_url=None):
+        """Ответ get_app_info своего приложения — та же структура TGetAppInfoResponse, что Яндекс
+        присылает на реальные приложения (сверено с записью RUTUBE), из записи каталога:
+        имя, описание, иконка, APK, версия, versionCode, размер, директива установки.
+        Поля яндексовских записей без аналога в каталоге (возраст, скриншоты, соглашения) опущены."""
+        base_url=(base_url or self.value['public_base_url']).rstrip('/')
+        icon=app.get('icon','')
+        icon=base_url+icon if icon.startswith('/__catalog/') else icon
+        apk=base_url+'/__catalog/apk/'+app['sha256'] if app.get('sha256') else app.get('apk_url','')
+        out=bytearray()
+        out+=textfield(1,app['id'])
+        out+=textfield(2,app.get('name',''))
+        out+=textfield(4,app.get('description',''))
+        out+=textfield(6,apk)
+        out+=textfield(7,app.get('version',''))
+        out+=textfield(9,app.get('package',''))
+        out+=textfield(11,icon)
+        out+=vint(13*8+0)+vint(int(app.get('version_code') or 0))
+        out+=textfield(15,install_directive(app['id']))
+        out+=textfield(16,vint(1*8+0)+vint(int(time.time()))+vint(2*8+0)+vint(int(app.get('size') or 0)))
+        return bytes(out)
 
     def patch(self,data,base_url=None):
         """Ответ get_app_catalog по режиму: direct — база как есть; merged — свои приложения
