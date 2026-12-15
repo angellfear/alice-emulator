@@ -53,6 +53,7 @@ Baseline тестов: `python -m pytest -q` → **61 passed**.
 | Контракт | observed | source | tested | device-tested | unsupported |
 |---|---|---|---|---|---|
 | POST rpc.alice /gproxy/get_app_catalog (патч каталога под эмулятор) | да | runtime.py | test_catalog, test_quasar_backend | нет записи | — |
+| POST rpc.alice /gproxy/get_app_info (карточка приложения) | да | catalog.py, dispatcher.py | test_app_catalog | да (.84, .85) | — |
 | GET /__catalog/icon/{hash} | да | catalog.icon | test_catalog | нет записи | — |
 | GET /__catalog/apk/{hash} | да | catalog.download | test_catalog | нет записи | — |
 | Admin: GET/PUT /api/catalog, POST /api/catalog/apk, PUT/DELETE /api/catalog/apps | да | app.py | test_catalog | нет записи | — |

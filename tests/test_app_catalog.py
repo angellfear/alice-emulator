@@ -6,7 +6,8 @@ import pytest
 
 from aiohttp import ClientSession
 
-from server_emulator.catalog import BASE_URL, Catalog, catalog_view, textfield, vint
+from server_emulator.catalog import (BASE_URL, INSTALL_TYPE_URL, Catalog, app_info_package,
+                                     catalog_view, fields, textfield, vint)
 from server_emulator.runtime import Runtime
 from server_emulator.server import create_app
 from tests.conftest import listen
@@ -61,6 +62,28 @@ def test_own_record_version_in_field_eight(tmp_path):
     assert mine["version_code"] == 5  # колонка видит versionCode в поле 8
     assert mine["apk_url"] == "https://rpc.alice.yandex.net/__catalog/apk/abc"
     assert mine["package"] == "com.test.palette"
+
+
+def test_app_info_generated_from_catalog_entry(tmp_path):
+    """Карточка своего приложения (get_app_info) генерируется из записи каталога: имя, описание,
+    package, versionCode, APK и иконка из sha256, директива установки; package из запроса — поле 3 → 1."""
+    write_catalog(tmp_path, {"mode": "merged", "public_base_url": "https://rpc.alice.yandex.net",
+                             "apps": [{"id": "a" * 36, "name": "Палитра", "package": "com.test.palette",
+                                       "description": "Описание", "icon": "/__catalog/icon/abc",
+                                       "version": "1.0", "version_code": 5, "sha256": "abc", "size": 42}]})
+    catalog = Catalog(tmp_path)
+    out = catalog.app_info(catalog.apps()[0])
+    parsed = {n: v for n, k, v, _ in fields(out)}
+    assert parsed[2].decode() == "Палитра" and parsed[4].decode() == "Описание"
+    assert parsed[9].decode() == "com.test.palette"
+    assert parsed[6].decode() == "https://rpc.alice.yandex.net/__catalog/apk/abc"
+    assert parsed[11].decode() == "https://rpc.alice.yandex.net/__catalog/icon/abc"
+    assert parsed[13] == 5  # versionCode — varint в поле 13
+    directive = parsed[15]
+    assert INSTALL_TYPE_URL.encode() in directive and ("a" * 36).encode() in directive
+    # запрос get_app_info: {3: {1: package, 2: 2}, 4: 1} — package извлекается разборщиком
+    request = textfield(3, textfield(1, "com.test.palette") + vint(2 * 8 + 0) + vint(2)) + vint(4 * 8 + 0) + vint(1)
+    assert app_info_package(request) == "com.test.palette" and app_info_package(b"") == ""
 
 
 def test_modes_direct_merged_own(tmp_path):

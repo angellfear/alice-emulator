@@ -56,6 +56,7 @@ Endpoint'ы — фиксированный список в коде (`updates.EN
 | Контракт | Поведение | Тест |
 |---|---|---|
 | POST/GET /gproxy/get_app_catalog | перехватывается при любом маршруте устройства (как OTA); режим каталога из catalog.json: `direct` — ответ Яндекса как есть, `merged` — ответ Яндекса и свои приложения, `own` — только свои. База direct/merged — живой запрос к Яндексу (мост upstream, петлю закрывает резолвер) с кешем последнего удачного ответа (`data/catalog/upstream.bin`); нет ни облака, ни кеша — merged отдаёт только свои, direct — 502. Запись приложения: поле 8 (varint) — versionCode, по нему колонка решает «Обновить»; gzip-каталог >8 MiB отклоняется | test_app_catalog, test_catalog |
+| POST /gproxy/get_app_info | перехватывается при любом маршруте устройства, те же режимы. Эмулятор всегда отдаёт свой сгенерированный ответ: package есть в каталоге (режимы own/merged) — ответ генерируется из записи каталога (имя, описание, иконка, APK, версия, versionCode, размер, директива установки `alice.apps.market.install`); остальное — живой ответ Яндекса (мост upstream, распаковка gzip на эмуляторе, лимит 8 MiB), без кеша — данные всегда актуальны. Яндекса нет: своё — из каталога, чужое — 502. Package из запроса: поле 3 → поле 1 | test_app_catalog |
 | GET /__catalog/icon/{hash} | иконка APK из хранилища каталога; ссылки своих приложений (иконка, APK) в каталоге — `https://rpc.alice.yandex.net/__catalog/…` (фронт TLS), как https-ссылки Яндекса: приложение каталога на колонке не грузит открытый http; прежние дефолты `http://…` в catalog.json переводятся на https при загрузке. Package и versionCode загруженного APK — из файла (нет versionCode в манифесте — 0, как у Android), правка отклоняется: иначе колонка вечно предлагает «обновление» (INVALID_UPDATE_APP_VERSION); записи сверяются с файлами однократно при загрузке | test_catalog, test_app_catalog |
 | GET /__catalog/apk/{hash} | скачивание APK с ограничениями | test_catalog |
 | Admin: GET/PUT /api/catalog, POST /api/catalog/apk, PUT/DELETE /api/catalog/apps/{id} | инвентарь/загрузка/правки | test_catalog |
@@ -146,7 +147,7 @@ meta `record_migration`); `record` как значение `route_mode` — 400.
 | `misses` | запросы без локального обработчика | AAPI-события колонки без обработчика и ответы на них (по `RefMessageId`) |
 
 Локальный обработчик — `Dispatcher.local_handler(host, method, path)` (без побочных эффектов): OTA-эндпоинт,
-builtin Quasar (`QuasarBackend.ROUTES`), включённый не-скриптовый эндпоинт, `get_app_catalog`. Запрос с
+builtin Quasar (`QuasarBackend.ROUTES`), включённый не-скриптовый эндпоинт, `get_app_catalog`, `get_app_info`. Запрос с
 обработчиком, ушедший в Яндекс в прокси, в `misses` не пишется; промах эмуляции и гибрида — пишется
 (`unhandled=1`). WS: `aapi_handlers.has_handler(trigger, settings)` — реестр обработчиков `@aapi_handler`. Звук (бинарный кадр без префикса `AAPI`)
 не пишется: в записи `close` — `audio_in_frames`/`audio_in_bytes`/`audio_out_frames`/`audio_out_bytes`.
